@@ -156,7 +156,7 @@ def main(argv=None) -> int:
     print(f"\n2. After release: {args.agent} in the lobby or not")
     _row(f"without {args.agent}", without_s)
     _row(f"with {args.agent}", with_s)
-    _gap(f"with minus without", without_s, with_s)
+    _gap("with minus without", without_s, with_s)
 
     post_matches = [m for m in matches if m["started_at"] >= release
                     and m["match_id"] in has_agent]
