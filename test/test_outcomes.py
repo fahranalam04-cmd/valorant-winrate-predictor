@@ -457,7 +457,8 @@ def test_the_report_says_which_matches_can_still_judge_the_model(conn):
             f"bulk{i}", f"2026-07-{i % 28 + 1:02d}T00:00:00Z"))
     fair = improve.fairness(conn, rows)
     assert sum(fair.values()) == 1
-    assert set(fair) == {"train", "val", "test"}
+    # "holdout": past the development end, in no split (model/holdout.py).
+    assert set(fair) == {"train", "val", "test", "holdout"}
 
 
 def test_the_report_runs_and_writes_its_findings(conn, capsys):

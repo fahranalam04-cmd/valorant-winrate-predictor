@@ -29,6 +29,7 @@ import ast
 import json
 import pathlib
 import re
+import sqlite3
 import sys
 
 sys.path.insert(0, ".")
@@ -50,9 +51,14 @@ class Report:
     def __init__(self) -> None:
         self.problems: list[str] = []
         self.notes: list[str] = []
+        # check function name -> problems it raised, for the ledger's FIRING
+        # cross-check (check_failure_ledger runs last).
+        self.fired: dict[str, int] = {}
 
     def problem(self, where: str, msg: str) -> None:
-        self.problems.append(f"{where}: {msg}")
+        line = f"{where}: {msg}"
+        if line not in self.problems:               # overlapping patterns
+            self.problems.append(line)
 
     def note(self, where: str, msg: str) -> None:
         self.notes.append(f"{where}: {msg}")
@@ -181,6 +187,147 @@ def png_text(path: pathlib.Path) -> dict[str, str]:
 
 # --- 2. figures quoted in prose ----------------------------------------
 
+def figure_docs() -> list[pathlib.Path]:
+    """The prose the figure and claim checks read: README plus every docs/*.md.
+
+    Separate from the module-level DOCS on purpose. DOCS feeds the player-total
+    and constant checks, which were tuned against four documents; DATA.md,
+    DASHBOARD.md and ROADMAP.md quote their own population figures ("as
+    collected" counts, per-page snapshots) that those checks would call stale.
+    The checks below are anchored on context words and exempt any number that
+    appears anywhere in the reports, so they can read everything.
+
+    Resolved at call time, not import time, so a test can point ROOT elsewhere.
+    """
+    return [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+
+
+def _read_json(path: pathlib.Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _floats(obj):
+    """Every number anywhere inside a parsed JSON value."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, (int, float)):
+        yield float(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _floats(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _floats(v)
+
+
+def _spellings(v: float) -> set[str]:
+    """The ways a document might write a metric: 0.546 / 0.5465, 54.6 / 55."""
+    out = {f"{v:.3f}", f"{v:.4f}"}
+    out |= {f"{v * 100:.0f}", f"{v * 100:.1f}", f"{v * 100:.2f}"}
+    return out
+
+
+def report_figures() -> tuple[set[str], set[int], dict]:
+    """(every spelling of every metric, every known match count, the shipped row).
+
+    Deliberately every model and every metric, not just the shipped model's. A
+    document that quotes the *baseline's* accuracy is correct, and a check that
+    cannot tell the two apart would flag it. Anything the reports can account
+    for is left alone; only a number nothing in them produced is flagged.
+    """
+    spellings: set[str] = set()
+    sizes: set[int] = set()
+    shipped_row: dict = {}
+    res = _read_json(ROOT / "reports" / "results.json") or {}
+    met = _read_json(ROOT / "reports" / "metrics.json") or {}
+    man = _read_json(ROOT / "reports" / "model_manifest.json") or {}
+    for blob in (res, met, man):
+        for v in _floats(blob):
+            if 0 <= v <= 1.5 and v != int(v):
+                spellings |= _spellings(v)
+    for k in ("n_train", "n_val", "n_test"):
+        for blob in (res, met):
+            if isinstance(blob.get(k), int):
+                sizes.add(blob[k])
+    for blob in (res.get("results") or [], met.get("models") or []):
+        for row in blob:
+            if isinstance(row.get("n"), int):
+                sizes.add(row["n"])
+            if row.get("name") == (res.get("shipped") or met.get("shipped")):
+                shipped_row = shipped_row or row
+    model = (man.get("artifacts") or {}).get("model.joblib") or {}
+    if isinstance(model.get("test", {}).get("n"), int):
+        sizes.add(model["test"]["n"])
+    return spellings, sizes, shipped_row
+
+
+def _context(text: str, line_no: int) -> str:
+    lines = text.splitlines()
+    return "\n".join(lines[max(0, line_no - 2):line_no + 1])
+
+
+# A written size is read as "the test set" only in wordings that cannot mean a
+# subset. "4,132 test matches" and "n = 25,422" are routinely subsets, so those
+# two are flagged only when the number is within SIZE_WINDOW of the real size --
+# a stale test-set size is a near miss, a subset is not.
+SIZE_WINDOW = 0.10
+_N = r"\**([\d,]{4,})\**"
+EXPLICIT_SIZE = (
+    re.compile(_N + r"-match\s+(?:held-out\s+)?test\s+set"),
+    re.compile(r"test\s+set\s+of\s+" + _N + r"\s+matches"),
+    re.compile(r"[Hh]eld-out\s+test\s+set:\s*" + _N),
+    re.compile(r"(?:on|of)\s+" + _N + r"\s+(?:held-out\s+)?matches"),
+)
+NEAR_SIZE = (
+    re.compile(_N + r"[\s-]+held-out\s+matches"),
+    re.compile(_N + r"\s+test\s+matches"),
+    re.compile(r"\bn\s*=\s*" + _N),
+)
+
+# Metric claims, each anchored on the metric's name. A bare 0.6xxx is never
+# read: the docs quote validation figures, subsets and replays.
+AUC_CLAIM = re.compile(r"\bAUC\b[ \t]*(?:of|=|is|at|:)?[ \t]*\**(0\.\d{3})\b")
+LOSS_CLAIM = re.compile(
+    r"\blog[ -]loss\b[ \t]*(?:of|=|is|was|at|:)?[ \t]*\**(0\.\d{4})\b", re.I)
+ACC_CLAIM = re.compile(
+    r"\b(\d{2}(?:\.\d)?)%\s+accuracy|\baccuracy\b[ \t]*(?:of|=|is|at|:)?"
+    r"[ \t]*\**(\d{2}(?:\.\d)?)%", re.I)
+ECE_CLAIM = re.compile(
+    r"\bECE\b[ \t]*(?:of|=|is|at|:)?[ \t]*\**(0\.\d{3,4}|\d\.\d{1,2}(?=%))", re.I)
+RANK_CLAIM = re.compile(
+    r"\b(?:rank baseline|avg rank \(fitted\)|rank,?)\s+(?:which\s+)?"
+    r"(?:scores?|reaches|gets|hits|at|is|of)\s+\**(0\.\d{3,4}|\d{2}\.\d%)", re.I)
+METRIC_CLAIMS = (("AUC", AUC_CLAIM), ("log loss", LOSS_CLAIM),
+                 ("accuracy", ACC_CLAIM), ("ECE", ECE_CLAIM),
+                 ("the rank baseline", RANK_CLAIM))
+
+
+# A metric figure is only read where the surrounding lines say it is a test
+# figure, and not where they say it is something else. Without the first the
+# docs' validation and historical quotes are flagged; without the second, the
+# equal-rank subset ("rank scores AUC 0.493 there") is.
+TEST_CONTEXT = re.compile(r"held-out|test set|test matches|\btest\b|shipped", re.I)
+OTHER_SCOPE = re.compile(
+    r"equal-rank|subset|\bsuch\b|validation|replay|drift|newer|"
+    r"older|bundle", re.I)
+# Dated narrative paragraphs record a past retrain's numbers on purpose.
+NARRATIVE = re.compile(
+    r"held a second time|a third time|a week later|second time", re.I)
+
+
+def _paragraph(text: str, pos: int) -> str:
+    start = text.rfind("\n\n", 0, pos) + 1
+    end = text.find("\n\n", pos)
+    return text[start:len(text) if end < 0 else end]
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
 def check_figures(rep: Report) -> None:
     """Claims about the held-out test set, against what the last run produced.
 
@@ -190,9 +337,19 @@ def check_figures(rep: Report) -> None:
     of which appear in results.json. A check with that signal-to-noise gets
     switched off, which is worse than not having it.
 
-    So this checks only claims that are unambiguous -- the size of the test set,
-    and the figures attached to the shipped model. Everything else is prose the
-    author owns.
+    So this reads only claims that name what they describe, in README.md and
+    every docs/*.md:
+
+      * the size of the test set, in the wordings that cannot mean a subset
+        ("N-match test set", "test set of N matches", "on N matches"), and in
+        the looser ones ("N held-out matches", "N test matches", "n = N") only
+        when N is a near miss of the real size;
+      * AUC, log loss, accuracy, ECE and the rank baseline, each only directly
+        after its own name.
+
+    A number is never flagged if any model's metric in results.json,
+    metrics.json or the manifest spells it that way, and a line is skipped if
+    it is HISTORICAL. It prefers missing a claim to crying wolf.
     """
     results = ROOT / "reports" / "results.json"
     if not results.exists():
@@ -201,26 +358,62 @@ def check_figures(rep: Report) -> None:
     r = json.loads(results.read_text(encoding="utf-8"))
     n_test, shipped = r.get("n_test"), r.get("shipped")
     by_name = {m["name"]: m for m in r["results"]}
+    spellings, sizes, _ = report_figures()
+    man = _read_json(ROOT / "reports" / "model_manifest.json") or {}
+    db_matches = ((man.get("built") or {}).get("database") or {}).get("matches")
 
-    for doc in DOCS:
+    for doc in figure_docs():
         if not doc.exists():
             continue
         text = doc.read_text(encoding="utf-8")
         # Matched across the whole document, not line by line: prose wraps, and
         # the stale claim this was written to catch had "on 6,132" ending one
         # line and "matches:" starting the next.
-        for m in re.finditer(r"(?:on|of)\s+\*{0,2}([\d,]{4,})\*{0,2}\s+"
-                             r"(?:held-out\s+)?matches", text):
-            line_no = text[:m.start()].count(chr(10)) + 1
-            context = chr(10).join(
-                text.splitlines()[max(0, line_no - 2):line_no + 1])
-            if HISTORICAL.search(context):
-                continue
-            got = int(m.group(1).replace(",", ""))
-            if n_test and got not in (n_test, r.get("n_train"), r.get("n_val")):
+        for pat in EXPLICIT_SIZE + NEAR_SIZE:
+            near = pat in NEAR_SIZE
+            for m in pat.finditer(text):
+                line_no = _line_of(text, m.start())
+                if (HISTORICAL.search(_context(text, line_no))
+                        or NARRATIVE.search(_paragraph(text, m.start()))):
+                    continue
+                got = int(m.group(1).replace(",", ""))
+                if not n_test or got in sizes:
+                    continue
+                if near and abs(got - n_test) / n_test > SIZE_WINDOW:
+                    continue
                 rep.problem(f"{doc}:{line_no}",
                             f"describes {m.group(1)} matches; the last run used "
                             f"{n_test:,} test / {r.get('n_train', 0):,} train")
+
+        # The database the shipped model was built from, as the manifest
+        # recorded it. A figure for the live database is expected to differ.
+        if db_matches:
+            for m in re.finditer(r"(?:built|trained|retrained|rebuilt)\s+(?:on|from)"
+                                 r"\s+(?:a\s+database\s+of\s+)?\**([\d,]{5,})\**"
+                                 r"\s+matches", text):
+                line_no = _line_of(text, m.start())
+                got = int(m.group(1).replace(",", ""))
+                if got != db_matches and not HISTORICAL.search(
+                        _context(text, line_no)):
+                    rep.problem(f"{doc}:{line_no}",
+                                f"says built on {m.group(1)} matches; the "
+                                f"manifest recorded {db_matches:,}")
+
+        for label, pat in METRIC_CLAIMS:
+            for m in pat.finditer(text):
+                line_no = _line_of(text, m.start())
+                ctx = _context(text, line_no)
+                if (HISTORICAL.search(ctx) or OTHER_SCOPE.search(ctx)
+                        or not TEST_CONTEXT.search(ctx)
+                        or NARRATIVE.search(_paragraph(text, m.start()))):
+                    continue
+                shown = next(g for g in m.groups() if g)
+                token = shown.rstrip("%")
+                if token in spellings or f"0{token}" in spellings:
+                    continue
+                rep.problem(f"{doc}:{line_no}",
+                            f"quotes {label} {shown}; no model in the reports "
+                            f"has that figure")
     if shipped and shipped in by_name:
         s = by_name[shipped]
         rep.note("reports/results.json",
@@ -300,6 +493,93 @@ def check_manifest(rep: Report) -> None:
                                f"rebuilt by hand? python tools/rebuild.py")
 
 
+# --- 2c. reports the docs cite that hold nothing -------------------------
+
+COUNT_KEYS = ("recorded", "settled", "n")
+
+
+def empty_report(blob) -> bool:
+    """True when a report's own top-level counts exist and are all zero.
+
+    `reports/live_review.json` is committed with recorded 0 and settled 0: it is
+    the empty state of a page that fills as the user plays. Citing it as
+    evidence reads as a result and is the absence of one.
+    """
+    if not isinstance(blob, dict):
+        return False
+    counts = [v for k, v in blob.items()
+              if (k in COUNT_KEYS or k.startswith("n_"))
+              and isinstance(v, int) and not isinstance(v, bool)]
+    return bool(counts) and not any(counts)
+
+
+def check_empty_reports(rep: Report) -> None:
+    """A committed report with n = 0 that README.md or docs/*.md points at."""
+    empty = [p.name for p in sorted((ROOT / "reports").glob("*.json"))
+             if empty_report(_read_json(p))]
+    for doc in figure_docs():
+        if not doc.exists():
+            continue
+        for i, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
+            for name in empty:
+                if name in line:
+                    rep.problem(f"{doc}:{i}",
+                                f"cites reports/{name}, which holds no "
+                                f"observations (every count is 0)")
+
+
+# --- 2d. claims bigger than their evidence ---------------------------------
+
+SE_GAP = re.compile(r"(\d+(?:\.\d+)?)\s+(?:standard\s+errors?|SEs?)\b", re.I)
+SMALL_N = re.compile(
+    r"\b(?:n\s*=\s*|on\s+|across\s+)\**(\d{1,3}(?:,\d{3})?|\d+)\**"
+    r"\s*(?:matches|players|teams|lobbies|games)?", re.I)
+WINNING = re.compile(
+    r"\b(?:beats?|outperforms?|improves?|improved|real edge|significant(?:ly)?|"
+    r"better by|wins? by)\b", re.I)
+LABELLED_NULL = re.compile(
+    r"\b(?:null|retract\w*|not significant|noise|tie[sd]?|indistinguishable|"
+    r"within one standard error|no (?:gap|edge|effect)|does not|did not|"
+    r"fails?|failed|not a)\b", re.I)
+MIN_CLAIM_N = 2_000
+
+
+def check_claim_size(rep: Report) -> None:
+    """A win claimed from fewer than 2,000 observations or under 2 standard errors.
+
+    The narrow form, on purpose. The docs are full of small samples that are
+    reported honestly, as nulls, and of "n = 25,422" style sizes that are not
+    the evidence for a claim. So it flags a paragraph only when all of these
+    hold: it contains a winning verb ("beats", "improves", "real edge"), it
+    states a gap in standard errors that is below 2 -- or states no gap and a
+    sample below 2,000 -- and nowhere in the paragraph does it say the result
+    is null, retracted, noise, a tie or not significant. Any gap of 2 SE or more
+    in the paragraph clears it. It misses claims phrased without those words.
+    """
+    for doc in figure_docs():
+        if not doc.exists():
+            continue
+        text = doc.read_text(encoding="utf-8")
+        pos = 0
+        for para in re.split(r"\n\s*\n", text):
+            at = text.find(para, pos)
+            pos = at + len(para)
+            if (not WINNING.search(para) or LABELLED_NULL.search(para)
+                    or HISTORICAL.search(para)):
+                continue
+            gaps = [float(g) for g in SE_GAP.findall(para)]
+            if gaps and max(gaps) >= 2:
+                continue
+            ns = [int(n.replace(",", "")) for n in SMALL_N.findall(para)]
+            small = [n for n in ns if n and n < MIN_CLAIM_N]
+            if (gaps and max(gaps) < 2) or (not gaps and small):
+                why = (f"a gap of {max(gaps)} standard errors" if gaps
+                       else f"a sample of {min(small):,}")
+                rep.problem(f"{doc}:{_line_of(text, at)}",
+                            f"claims a win on {why}, and does not call it "
+                            f"null, noise or a tie")
+
+
 # --- 3. population claims ----------------------------------------------
 
 def check_population(rep: Report) -> None:
@@ -311,7 +591,10 @@ def check_population(rep: Report) -> None:
         if not s.database_path.exists():
             rep.note("database", "absent; skipping population checks")
             return
-        conn = schema.connect(s.database_path)
+        # Read-only. `schema.connect` opens read-write and switches the file to
+        # WAL, which an audit running beside the live crawler must never do.
+        conn = sqlite3.connect(schema.uri(s.database_path), uri=True)
+        conn.row_factory = sqlite3.Row
     except Exception as e:                       # noqa: BLE001
         rep.note("database", f"unreadable ({type(e).__name__}); skipped")
         return
@@ -466,14 +749,59 @@ def check_undefined(rep: Report) -> None:
                             f"-- NameError when this line runs")
 
 
+# --- 7. the failure ledger -----------------------------------------------
+
+def check_data_quality(rep: Report) -> None:
+    """Child rows whose own started_at is missing or disagrees with their match.
+
+    The development connection filters match_players by the parent match's
+    start, so such a row is not silently hidden -- but anything that gates
+    history on the child's own column would mis-time it. Read-only.
+    """
+    from valwr import config
+    from valwr.model import holdout
+    from valwr.store import schema
+    s = config.load(require_key=False)
+    if not s.database_path.exists():
+        rep.note("data quality", "database absent; skipped")
+        return
+    conn = sqlite3.connect(schema.uri(s.database_path), uri=True)
+    for problem in holdout.data_quality_problems(conn):
+        rep.problem("data quality", problem)
+
+
+def check_failure_ledger(rep: Report) -> None:
+    """Every recorded failure names a guard that exists, and the doc is current.
+
+    The checking lives in tools/failure_ledger.py, shared with
+    test/test_failure_ledger.py, so CI and this audit fail on the same holes.
+    """
+    import importlib.util
+    if not (ROOT / "reports" / "failure_ledger.json").exists():
+        rep.note("reports/failure_ledger.json", "absent; skipping")
+        return
+    spec = importlib.util.spec_from_file_location(
+        "failure_ledger", pathlib.Path(__file__).resolve().parent / "failure_ledger.py")
+    fl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fl)
+    for problem in fl.problems(ROOT.resolve()) + fl.firing_problems(
+            rep.fired, ROOT.resolve()):
+        where, _, msg = problem.partition(": ")
+        rep.problem(where, msg)
+
+
 CHECKS = (
     ("frozen artefacts", check_artefacts),
     ("figures in prose", check_figures),
     ("model manifest", check_manifest),
+    ("empty reports cited", check_empty_reports),
+    ("claim sizes", check_claim_size),
     ("population claims", check_population),
     ("duplicated constants", check_constants),
     ("dead imports", check_imports),
     ("undefined names", check_undefined),
+    ("data quality", check_data_quality),
+    ("failure ledger", check_failure_ledger),
 )
 
 
@@ -490,10 +818,12 @@ def main(argv=None) -> int:
 
     rep = Report()
     for name, fn in CHECKS:
+        before = len(rep.problems)
         try:
             fn(rep)
         except Exception as e:                   # noqa: BLE001
             rep.problem(name, f"the check itself failed: {type(e).__name__}: {e}")
+        rep.fired[fn.__name__] = len(rep.problems) - before
 
     if rep.notes and not args.quiet:
         print("\n  Context")

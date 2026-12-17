@@ -49,3 +49,47 @@ def pytest_unconfigure(config):
     import gc
     gc.collect()
     shutil.rmtree(_SANDBOX, ignore_errors=True)
+
+
+# --- the failure ledger's statuses against what actually ran -------------
+#
+# Every pytest outcome of this session, keyed "test/file.py::test_name" (all
+# parametrizations folded together: a guard passes only if every case does).
+# test_failure_ledger.py::test_every_status_agrees_with_this_runs_outcomes is
+# moved to the very end of the run and compares them with the ledger, so a
+# "guarded" entry whose test failed, or a "FIRING" entry whose test passed, is
+# a counted failure of the run rather than a document that quietly lies.
+
+OUTCOMES: dict[str, str] = {}
+# Every test this session will run, keyed the same way, fixed after `-k` and
+# other deselection: the status check uses it to tell a full run (every
+# ledger guard collected) from a subset run, which it skips rather than fails.
+COLLECTED: set[str] = set()
+LAST = "test_every_status_agrees_with_this_runs_outcomes"
+
+
+def _key(nodeid: str) -> str:
+    path, _, name = nodeid.partition("::")
+    return f"{path.replace(os.sep, '/')}::{name.split('[', 1)[0]}"
+
+
+def pytest_collection_finish(session):
+    COLLECTED.update(_key(i.nodeid) for i in session.items)
+
+
+def pytest_collection_modifyitems(session, config, items):
+    last = [i for i in items if i.name == LAST]
+    if last:
+        items[:] = [i for i in items if i.name != LAST] + last
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" or report.outcome != "passed":
+        key = _key(report.nodeid)
+        prior = OUTCOMES.get(key)
+        if report.failed or prior == "failed":
+            OUTCOMES[key] = "failed"
+        elif report.skipped and prior is None:
+            OUTCOMES[key] = "skipped"
+        elif report.passed and prior in (None, "skipped"):
+            OUTCOMES[key] = "passed"

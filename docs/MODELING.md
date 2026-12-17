@@ -30,9 +30,12 @@ than moving the goalposts. Matchmaking is better at producing even games than
 the estimate assumed; [MODEL-CHOICE.md](MODEL-CHOICE.md) shows every model
 lands in the same place.
 
-**Above AUC 0.75, assume leakage.** Not "be cautious" — assume it, and go
-looking. Every implausibly good result in this problem space has turned out to
-be a feature carrying outcome information.
+**Above AUC 0.60, assume leakage — and training refuses to ship.** Not "be
+cautious": `train.LEAK_CEILING_AUC` makes a run that crosses it exit without
+writing a bundle, and `tools/gate.py` fails a candidate above it. A measured
+diagnostic put the realistic pre-match ceiling on this data near 0.56, so 0.60
+is headroom, not a target. Every implausibly good result in this problem space
+has turned out to be a feature carrying outcome information.
 
 Beating the rank baseline by a few points of log loss, with good calibration, is
 a genuinely good result here. Write that up confidently.
@@ -267,13 +270,138 @@ Run both before believing any result.
 
 ## Validation protocol
 
-**Splits.** Time-ordered, by match start:
+**Splits.** Time-ordered, by match start, at fixed calendar boundaries
+(`holdout.TRAIN_END`, `VAL_END`, `DEVELOPMENT_END`, named together as
+`holdout.EPOCH`):
 ```
-|--------- train (70%) ---------|--- val (15%) ---|--- test (15%) ---|
-                                                   ^ touched once
+|------ train ------|-- validation --|-- dev test --|== holdouts ==
+               2026-11-05       2026-11-29     2026-12-07
 ```
-The test slice is for the final number. Tuning against it repeatedly is a slower
-form of the same overfitting.
+At epoch 1 that is 84,228 training matches over 518 days, 36,840 validation
+matches over 24 days and 40,312 development-test matches over 9 days. The
+boundaries used to be a 70/15/15 by match count. That moved with every crawl,
+so a feature matrix never matched its reader a week later, and because match
+volume is lumpy the validation slice covered only five days. Fixed dates do not
+move; the matches inside them still can, when the crawler backfills older
+history, so every bundle and matrix records each slice's count and id hash and
+the gate compares two models only on the validation ids both were scored on.
+The development test slice is touched once per training run and never chooses
+anything.
+
+**Selection happens on validation.** The shipped model, the one-standard-error
+band and its standard error are all validation quantities; the test slice is
+scored and reported and never chooses between models. It can veto: the leak
+ceiling is checked on test as well as validation, and a breach on either stops
+the run. That is a deliberate exception -- a leak alarm should not be
+silenceable by which slice the leak shows on -- and it can only refuse every
+model, never pick one. The validation-fitted stages (the calibrators, the
+margin link, and the booster's early stopping) are where out-of-fold scoring
+applies: calibrators and the margin link are scored on validation out of fold,
+and the calibration method itself (none, Platt or isotonic) is chosen on
+out-of-fold loss. The booster's early stopping is not cross-fitted; its
+validation score is optimistic, and `tools/gate.py` refuses to judge any
+candidate that uses it, or the margin link, on that slice.
+
+**Holdouts.** Everything above lives in development data, which ends at
+`holdout.DEVELOPMENT_END`. After it sit two sets defined in
+`valwr/model/holdout.py`. The *confirmation* set is a stored list of 29,952
+match ids (`reports/holdout_confirmation_ids.txt.gz`, pinned by hash): the
+eligible matches in its window that the crawler had first seen by the freeze
+instant. It is stored rather than re-derived because the window kept growing
+as the crawler found older matches, and a later re-parse could change which
+matches are eligible; the scorer scores the stored ids that are still eligible
+and reports how many dropped, and why. The
+*prospective* set is open-ended and still filling; each look records its size
+and id hash, and the headline number is scored there once it holds 5,000
+matches. Analysis code opens the database through `holdout.open_development`,
+a read-only connection that cannot return a holdout row. The scorer,
+`tools/score_holdout.py`, is the only evaluation code that reads holdout
+outcomes (serving code opens the database unrestricted too, below, but never
+fits or scores a model), and it writes a ledger line to `reports/holdout_ledger.jsonl` before it reads any
+outcome, then a result line -- including for a look that finds nothing or
+crashes. Code outside that boundary still exists: the dashboard and its live
+review read every recorded prediction, by design, and the in-match extraction
+(`valwr/inmatch/`) stores every match, holdouts included, with a development
+flag that its loader uses to refuse the rest. Two looks are recorded as
+contamination. Look #0: one exploratory diagnostic ran over the confirmation
+window before the freeze. Look #1: while probing the raw format, before its
+loader existed, the in-match builder printed one holdout-period match. It also
+tallied results, sides and roles over about 2,700 matches from mixed periods
+and counted the 30,523 matches past the development end by month. Nothing was
+fitted or tuned on either. Epoch-roll validation ignores contamination lines.
+
+**Serving is not evaluation.** Two read-only connections, enforced by
+`test/test_holdout.py`:
+
+- `holdout.open_development` is for everything that fits, tunes, selects or
+  scores a model. It sees development rows only. The model bundle and its
+  norms are built through it, and so are the evaluation tools. It refuses any
+  statement containing `WITH`, because a common table expression named like
+  one of its views would pass its checks. It also refuses the methods that read
+  below them (`backup`, `serialize`, `blobopen`, `iterdump`).
+- `holdout.open_serving` sees everything. It may be called only from
+  `valwr/live/`, `valwr/dash/` and the two index builders
+  (`tools/build_role_index.py`, `tools/build_perf_index.py`), and never from
+  training, analysis or the gate. Predicting the match being played now needs
+  every player's history up to now. The index builders still fit at
+  `TRAIN_END` by their own choice, so the role-score comparisons can test them
+  on later data. Serving modules may not import training, evaluation or
+  analysis code (tested). Nothing traces the connection itself past that, so
+  it could still reach shared feature code (ledger H17, partial).
+
+**Rolling the evaluation epoch.** An epoch is spent once its prospective set
+has been scored. Rolling is a deliberate code change, never automatic:
+
+1. Give the prospective window an end: set `holdout.PROSPECTIVE_END` in code.
+   Then score the closed window through
+   `tools/score_holdout.py --set prospective` with the shipped model. That look
+   is ledgered like any other, and its number is the epoch's headline.
+2. Propose the next epoch's constants. The confirmation and prospective data
+   fold into development: new `TRAIN_END`, `VAL_END` and `DEVELOPMENT_END`,
+   and a new confirmation window and `PROSPECTIVE_START` after them.
+   `holdout.validate_epoch` must return no problems. It checks that the
+   boundaries increase, that validation is at least 21 days, and that
+   development moves forward. It also needs step 1's look in the ledger:
+   from this epoch, on the prospective set, with status `scored`. That look
+   must have at least 5,000 matches actually scored, use the closed window,
+   and use the shipped model's sha256. The proposed development end may not
+   pass the last match that look scored.
+3. In the same change, bump `EPOCH`, freeze the new confirmation id list, and
+   append a ledger line of kind `"epoch_roll"` naming the old and new
+   constants. Matrices and bundles from the old epoch stop matching their
+   readers, so a retrain follows.
+
+**Acceptance.** A candidate replaces the shipped model only through
+`tools/gate.py`. It must meet every requirement:
+
+- nothing fitted on the validation slice it is judged on, and a bundle that
+  records this epoch and a train slice ending before that slice;
+- a clean shuffled-target check that refits its own learner;
+- exact mirror symmetry, with exemptions only from a fixed list in the code;
+- under the leak ceiling;
+- on the validation matches both models were scored on, with the two
+  matrices agreeing on every shared match's target, over at least 21
+  days, a per-match log-loss gain of more than twice the larger of two
+  standard errors (one resamples whole days, one resamples 7-day blocks);
+- a positive gain in at least three of the window's four chronological
+  quarters.
+
+Train's own selection applies the same mirror rule and the same standard
+error, so it never ships what the gate would refuse. In practice only the
+no-intercept logistic regression is symmetric, so it is the only model train
+can ship today. Every gate run is appended to `reports/gate_ledger.jsonl`, and
+the gate prints how many attempts this incumbent has faced.
+
+The rule is not as strict as two standard errors suggests. In simulation with
+zero true gain it passes 2.3% of candidates when days are independent (7 of 300
+simulations), 14.3% when day effects persist from day to day (AR 0.7, 43 of 300)
+and 24.3% at AR 0.9 (73 of 300). These are `FALSE_PASS_COUNTS` in
+`tools/gate.py`, which the gate prints and a test checks this paragraph
+against. Twenty-four
+days hold too few 7-day blocks for any block bootstrap to see that persistence.
+The gate prints these rates with every verdict, and more validation days (a
+later epoch) is the remedy. Players also recur across days, which neither
+bootstrap sees.
 
 **Metrics.** Report all four:
 
@@ -288,7 +416,8 @@ has to *mean* something: of matches predicted at 58%, roughly 58% should be won.
 A model can have good AUC and useless calibration.
 
 - Fit isotonic and Platt calibration on the validation slice, never on test,
-  and keep whichever scores better there. **As built, neither ships:** the
+  and keep whichever -- including no calibration -- scores best out of fold
+  there. **As built, neither ships:** the
   better of the two, isotonic, made held-out log loss worse (0.6899 against
   0.6890). The raw logistic model is already calibrated to within a point.
 - Produce a **reliability diagram** — predicted probability vs observed

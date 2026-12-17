@@ -27,7 +27,6 @@ import argparse
 import sys
 
 import numpy as np
-import pandas as pd
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 
 sys.path.insert(0, ".")
@@ -35,7 +34,6 @@ sys.path.insert(0, ".")
 from valwr import config
 from valwr.model import split
 from valwr.model.train import feature_columns, fit_logistic
-from valwr.store import schema
 
 COMP = ["d_n_duelist", "d_has_duelist", "d_n_controller", "d_has_controller",
         "d_n_initiator", "d_has_initiator", "d_n_sentinel", "d_has_sentinel",
@@ -59,9 +57,16 @@ def main(argv=None) -> int:
     if not cache.exists():
         print(f"no {cache.name} -- run `python -m valwr.model.train` first")
         return 1
-    b = split.compute(schema.connect(s.database_path))
-    df = pd.read_parquet(cache)
-    df = split.apply(df, b).sort_values("started_at").reset_index(drop=True)
+    from valwr.features import build as fb
+    from valwr.model.holdout import open_development
+    b = split.compute(open_development(s.database_path))
+    try:
+        df, meta = fb.read_matrix(cache, expect=fb.matrix_meta(
+            norms_as_of=b.train_end, boundaries=b, min_coverage=5))
+    except fb.MatrixMismatch as e:
+        print(f"  {e}")
+        return 1
+    df = split.apply(df, split.from_matrix(meta)).sort_values("started_at").reset_index(drop=True)
     df = df.drop_duplicates(subset="match_id", keep="first")
 
     shipped = feature_columns(df)

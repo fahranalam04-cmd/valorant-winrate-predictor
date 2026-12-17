@@ -24,7 +24,7 @@ import pandas as pd
 
 from valwr import config
 from valwr.model import baselines, evaluate, serving, split
-from valwr.store import schema
+from valwr.model.holdout import open_development
 
 REPORTS = Path(__file__).resolve().parent.parent.parent / "reports"
 
@@ -35,10 +35,19 @@ STAMP_KEY = "Source"
 AGGREGATES = ("_mean", "_max", "_min", "_std")
 
 
-def load(conn):
+def load(conn, bundle: dict):
+    """The matrix, sliced at the boundaries it was built with.
+
+    Refuses (features.build.MatrixMismatch) a matrix with no recorded build,
+    or one built at different norms from `bundle`: scoring a model on
+    features normalised differently from its training is scoring it on
+    inputs it never saw.
+    """
+    from valwr.features import build as fb
     s = config.load(require_key=False)
-    df = pd.read_parquet(s.database_path.parent / "features.parquet")
-    b = split.compute(conn)
+    df, meta = fb.read_matrix(s.database_path.parent / "features.parquet",
+                              expect=fb.expect_for_bundle(bundle))
+    b = split.from_matrix(meta)
     # The same ordering train.py applies before de-duplicating, so both keep
     # the same copy of a match collected via several players.
     df = split.apply(df, b).sort_values("started_at").reset_index(drop=True)
@@ -125,7 +134,7 @@ def main(argv=None) -> int:
     import joblib
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
     bundle_path = s.models_path / "model.joblib"
     if not bundle_path.exists():
         print(f"no model at {bundle_path}; run python -m valwr.model.train first")
@@ -133,7 +142,12 @@ def main(argv=None) -> int:
     bundle = joblib.load(bundle_path)
     shipped = bundle["best"]
 
-    df = load(conn)
+    from valwr.features.build import MatrixMismatch
+    try:
+        df = load(conn, bundle)
+    except MatrixMismatch as e:
+        print(f"  {e}")
+        return 1
     tr = df[df["slice"] == "train"]
     te = df[df["slice"] == "test"]
 

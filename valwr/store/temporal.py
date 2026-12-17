@@ -59,8 +59,9 @@ SELECT mp.match_id, mp.started_at, mp.puuid, mp.team, mp.agent, mp.tier,
        -- Round- and kill-derived components (Phase 3). Omitting these is not
        -- a visible error: per_round_rates() simply divides by a missing
        -- rounds_played, returns None for everything, and every performance
-       -- feature silently collapses to its default. Keep this list in step
-       -- with valwr/rating/components.py.
+       -- feature silently collapses to its default. Keep this list matching
+       -- valwr/rating/components.py (the development connection refuses
+       -- any statement containing the CTE keyword, comments included).
        mp.rounds_played, mp.first_bloods, mp.first_deaths, mp.multikills,
        mp.trade_kills, mp.traded_deaths, mp.kast_rounds, mp.clutches,
        -- The spike. NULL on rows written before these columns existed, which

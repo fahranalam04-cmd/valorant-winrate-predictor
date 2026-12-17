@@ -42,7 +42,8 @@ from valwr.live import predict as LP
 from valwr.live.roster import LiveMatch, LivePlayer
 from valwr.live.resolve import Resolution
 from valwr.model import evaluate, split
-from valwr.store import schema
+from valwr.model.holdout import DEVELOPMENT_END
+from valwr.model.holdout import open_development
 
 # The two paths share build_match, so they should agree to floating-point
 # noise. Anything above this is a real difference in how inputs are assembled.
@@ -87,16 +88,16 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
     b = split.compute(conn)
     bundle = joblib.load(s.models_path / "model.joblib")
     print(f"model: {bundle['best']}, {len(bundle['columns'])} features")
 
     lo, hi = ((b.train_end, b.val_end) if args.period == "val"
-              else (b.val_end, 1 << 62))
+              else (b.val_end, DEVELOPMENT_END))
     matches = conn.execute(
-        "SELECT * FROM matches WHERE started_at >= ? AND started_at < ? "
-        "AND winner IN ('Blue','Red')", (lo, hi)).fetchall()
+        "SELECT m.* FROM matches m WHERE m.started_at >= ? AND m.started_at < ? "
+        f"AND {split.TARGET_SQL}", (lo, hi)).fetchall()
     print(f"{len(matches):,} resolved matches in the {args.period} period")
 
     rng = random.Random(args.seed)

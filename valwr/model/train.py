@@ -1,7 +1,8 @@
 """The training pipeline: python -m valwr.model.train
 
-Climbs the baseline ladder in order. Each rung must beat the one below on the
-held-out test set before the next is worth anything.
+Climbs the baseline ladder in order. What ships is chosen on the VALIDATION
+slice; the test slice is scored and reported, and never chooses between
+models. It can only veto: see the leak ceiling below.
 
 Ordering matters and is the whole reason this is one script rather than
 several: the split boundary is computed first, the feature matrix is built at
@@ -9,7 +10,21 @@ that cutoff, and only then is anything fitted. Building first and splitting
 afterwards fits population statistics on held-out rows.
 
 The test slice is scored once, at the end. Tuning against it repeatedly is a
-slower form of overfitting.
+slower form of overfitting -- and choosing the shipped model on it, as this
+script did until the selection was moved to validation, is tuning against it.
+
+Two checks refuse the run outright rather than printing a warning nobody acts
+on: the shuffled-target check, and a hard AUC ceiling (LEAK_CEILING_AUC). A
+refused run writes no results.json and no bundle.
+
+**The test slice can veto a run, deliberately.** The ceiling is checked on
+validation AND test, so a model that crosses it on test stops the run. That
+is test data influencing whether anything ships, which the alternative --
+deciding on validation alone and merely flagging a test breach -- would
+avoid. The stricter choice was taken: a leak alarm should not be silenceable
+by where the leak happens to show, and the veto cannot pick a model, only
+refuse all of them. What it costs is that a refused run's test slice has been
+looked at once more before the next attempt.
 """
 
 from __future__ import annotations
@@ -19,12 +34,11 @@ import json
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 from valwr import config
 from valwr.features import build as fb
-from valwr.model import baselines, evaluate, serving, split
-from valwr.store import schema
+from valwr.model import baselines, evaluate, holdout, serving, split
+from valwr.model.holdout import open_development
 
 # The repository's reports/, where everything that reads results.json looks.
 # This was "two folders above the database", which was the repository only
@@ -38,6 +52,60 @@ RANDOM_STATE = 17
 # 0.6889 at the optimum against 0.6890 at the previous 0.1 -- which is
 # itself the finding: regularisation is not what is limiting this model.
 LOGISTIC_C = 0.03
+
+# A pre-match model scoring above this AUC is assumed to be leaking, and the
+# run is refused. A measured diagnostic of how much lobby-relative past
+# performance can predict at all put the realistic pre-match ceiling at about
+# 0.56 (range 0.55-0.58) on this data, and published honest benchmarks for
+# matchmade games sit below 0.70. 0.60 leaves headroom above everything
+# measured while still catching a feature that encodes the outcome.
+LEAK_CEILING_AUC = 0.60
+
+# Models exempt from the ceiling because they are *meant* to see the outcome
+# (an oracle used as a sanity bound). Train fits none; kept explicit so adding
+# one is a visible decision.
+ORACLE_MODELS: frozenset[str] = frozenset()
+
+# Swapping the two teams must give exactly 1 - p. Shared with tools/gate.py,
+# which applies the same rule: train only ships what the gate would accept.
+MIRROR_TOLERANCE = 1e-9
+# Model name -> why it may be non-symmetric. Empty: every model here predicts
+# a pre-match outcome whose sides are interchangeable. An in-match model would
+# be added by name, in review -- never by the bundle declaring itself exempt.
+MIRROR_EXEMPT: dict[str, str] = {}
+
+
+def mirror_error(bundle: dict, frame) -> float:
+    """max |p(X) + p(-X) - 1| over `frame`, for the model `bundle` ships."""
+    cols = bundle["columns"]
+    neg = frame.copy()
+    neg[cols] = -neg[cols]
+    p = serving.probabilities(bundle, frame)
+    q = serving.probabilities(bundle, neg)
+    return float(np.max(np.abs(p + q - 1))) if len(p) else 0.0
+
+
+def selection_se(y, p, started_at) -> tuple[float, str]:
+    """The standard error the one-SE band is drawn with, and which one it is.
+
+    The larger of the day-cluster and 7-day moving-block bootstraps -- the same
+    interval tools/gate.py judges by. Falls back to the naive SE, loudly, only
+    when the slice is too short for either (a toy fixture, never real data).
+    """
+    c = evaluate.cluster_mean_se(evaluate.per_match_log_loss(y, p), started_at)
+    if np.isfinite(c["se"]):
+        kind = "7-day block" if c["se"] == c["se_block"] else "day cluster"
+        return c["se"], f"{kind} over {c['n_days']} days"
+    print("  WARNING: validation too short for a cluster SE; using the naive one")
+    return evaluate.log_loss_standard_error(y, p), "naive (slice too short)"
+
+
+# Bundle components fitted or early-stopped on the validation slice: the
+# booster (early stopping) and the margin link (fitted on validation).
+VALIDATION_FITTED = frozenset({"gbm", "margin_link"})
+
+# Folds for scoring validation-fitted stages out of fold. See cross_fit().
+VAL_FOLDS = 5
 
 # Preference order when models are statistically tied. Lower is simpler, and
 # simpler wins ties: fewer moving parts to explain, and less to go wrong in
@@ -148,39 +216,118 @@ def fit_margin_model(Xtr, m_tr, Xva, m_va, Xte, y_va, p_shape=None):
     return reg, link, link.predict_proba(reg.predict(Xte).reshape(-1, 1))[:, 1]
 
 
+CALIBRATION_METHODS = ("none", "platt", "isotonic")   # ties go to the earlier
+
+
+def _calibrator(method: str):
+    """fit(p, y) -> predict(p) for one calibration method ("none" = identity)."""
+    from sklearn.isotonic import IsotonicRegression
+    from sklearn.linear_model import LogisticRegression
+
+    def fit(p, y):
+        p = np.asarray(p, dtype=float)
+        if method == "none":
+            return lambda q: np.clip(np.asarray(q, dtype=float), 1e-6, 1 - 1e-6)
+        if method == "isotonic":
+            iso = IsotonicRegression(out_of_bounds="clip", y_min=0.02, y_max=0.98)
+            iso.fit(p, y)
+            return lambda q: np.clip(iso.predict(np.asarray(q, dtype=float)),
+                                     1e-6, 1 - 1e-6)
+        platt = LogisticRegression(max_iter=1000)
+        platt.fit(p.reshape(-1, 1), y)
+        return lambda q: platt.predict_proba(
+            np.asarray(q, dtype=float).reshape(-1, 1))[:, 1]
+    return fit
+
+
 def calibrate(p_val, y_val, p_test):
     """Calibrate on validation, applied to test. Never fitted on test.
 
-    Tries isotonic and Platt and keeps whichever scores better on validation.
-    Isotonic is the more flexible of the two and, on a signal this weak, it
-    overfits: fitted blindly it made log loss WORSE than the uncalibrated
-    model (0.6976 against 0.6922). Choosing between them on held-out data
-    rather than by preference is the fix.
+    Chooses among no calibration, Platt and isotonic by OUT-OF-FOLD log loss
+    on validation. Isotonic is the most flexible and, on a signal this weak,
+    it overfits: fitted blindly it made log loss WORSE than the uncalibrated
+    model (0.6976 against 0.6922). Comparing the methods on the same rows they
+    were fitted on repeated that mistake one level up: on a signal this weak
+    isotonic nearly always "wins" in-sample and then loses on fresh rows (see
+    test_calibration_is_chosen_on_validation_not_assumed). Each method is
+    therefore scored by cross_fit, and "none" is a candidate.
+
+    Returns (calibrated test probabilities, (method, fitted calibrator)).
     """
-    import numpy as np
-    from sklearn.isotonic import IsotonicRegression
-    from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import log_loss
 
-    iso = IsotonicRegression(out_of_bounds="clip", y_min=0.02, y_max=0.98)
-    iso.fit(p_val, y_val)
-
-    platt = LogisticRegression(max_iter=1000)
-    platt.fit(np.asarray(p_val).reshape(-1, 1), y_val)
-
-    ll_iso = log_loss(y_val, np.clip(iso.predict(p_val), 1e-6, 1 - 1e-6),
-                      labels=[0, 1])
-    ll_platt = log_loss(
-        y_val, platt.predict_proba(np.asarray(p_val).reshape(-1, 1))[:, 1],
-        labels=[0, 1])
-
-    if ll_iso <= ll_platt:
-        return np.clip(iso.predict(p_test), 1e-6, 1 - 1e-6), ("isotonic", iso)
-    return (platt.predict_proba(np.asarray(p_test).reshape(-1, 1))[:, 1],
-            ("platt", platt))
+    oof = {m: log_loss(y_val, cross_fit(p_val, y_val, _calibrator(m)), labels=[0, 1])
+           for m in CALIBRATION_METHODS}
+    method = min(CALIBRATION_METHODS, key=lambda m: oof[m])
+    fit = _calibrator(method)(p_val, y_val)
+    return fit(p_test), (method, fit)
 
 
-def shuffled_target_check(X, y, X_test, y_test, draws: int = 25) -> dict:
+def cross_fit(x, y, fit, folds: int = VAL_FOLDS) -> np.ndarray:
+    """Out-of-fold predictions within one slice, in contiguous time folds.
+
+    The calibrators and the margin link are fitted ON validation, so scoring
+    them on validation is scoring them on their own training data: optimistic,
+    and an optimistic "best" narrows the one-standard-error band and can push
+    the simpler models out of it. Each fold is predicted by a copy fitted on
+    the other folds instead. `fit(x, y)` returns a predict function.
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y)
+    out = np.empty(len(x), dtype=float)
+    for idx in np.array_split(np.arange(len(x)), folds):
+        keep = np.ones(len(x), dtype=bool)
+        keep[idx] = False
+        out[idx] = fit(x[keep], y[keep])(x[idx])
+    return out
+
+
+def _margin_link_fit(m, y):
+    from sklearn.linear_model import LogisticRegression
+    link = LogisticRegression(max_iter=1000)
+    link.fit(np.asarray(m, dtype=float).reshape(-1, 1), y)
+    return lambda q: link.predict_proba(np.asarray(q, dtype=float).reshape(-1, 1))[:, 1]
+
+
+def choose_model(val_results, se: float):
+    """The one-standard-error rule, on validation scores only.
+
+    Returns (name, eligible). `val_results` must be scores on the validation
+    slice; train.main asserts that before calling.
+    """
+    ranked = sorted(val_results, key=lambda r: r.log_loss)
+    threshold = ranked[0].log_loss + se
+    eligible = [r for r in ranked if r.log_loss <= threshold]
+    return min(eligible, key=lambda r: COMPLEXITY.get(r.name, 99)).name, eligible
+
+
+def shuffled_clean(shuf: dict) -> bool:
+    return shuf["sigmas_from_chance"] < 3.0 and shuf["draws_over_threshold"] == 0
+
+
+def leak_failures(shuf: dict, scored: dict[str, list]) -> list[str]:
+    """Every reason this run must not ship, empty when it may.
+
+    `scored` maps a slice name to the Scores computed on it.
+    """
+    out = []
+    if not shuffled_clean(shuf):
+        out.append(
+            f"shuffled-target check failed: mean AUC {shuf['mean']:.4f}, "
+            f"{shuf['sigmas_from_chance']:.1f} sigma from chance, "
+            f"{shuf['draws_over_threshold']}/{shuf['draws']} draws over 0.55")
+    for slice_name, results in scored.items():
+        for r in results:
+            if r.name in ORACLE_MODELS or not np.isfinite(r.auc):
+                continue
+            if r.auc > LEAK_CEILING_AUC:
+                out.append(f"{r.name} scored AUC {r.auc:.3f} on {slice_name}, "
+                           f"above the {LEAK_CEILING_AUC} leak ceiling")
+    return out
+
+
+def shuffled_target_check(X, y, X_test, y_test, draws: int = 25,
+                          fit=None) -> dict:
     """Retrain on shuffled labels repeatedly; the AUCs must centre on 0.5.
 
     If a model can predict shuffled labels, a feature encodes the outcome.
@@ -194,7 +341,7 @@ def shuffled_target_check(X, y, X_test, y_test, draws: int = 25) -> dict:
     aucs = []
     for seed in range(draws):
         rng = np.random.default_rng(seed)
-        model = fit_logistic(X, rng.permutation(y))
+        model = (fit or fit_logistic)(X, rng.permutation(y))
         aucs.append(roc_auc_score(y_test, model.predict_proba(X_test)[:, 1]))
     a = np.asarray(aucs)
     se = a.std() / max(len(a) ** 0.5, 1e-9)
@@ -217,7 +364,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
 
     # --- 0. every agent in the data has a role ----------------------
     # Otherwise the composition features quietly count that player as no
@@ -232,16 +379,22 @@ def main(argv=None) -> int:
     # --- 1. boundary first, matrix second ---------------------------
     b = split.compute(conn)
     print(f"split boundary: train ends {b.train_end}, val ends {b.val_end} "
-          f"({b.n_matches:,} resolved matches)")
+          f"({b.n_matches:,} eligible development matches)")
 
     cache = s.database_path.parent / "features.parquet"
+    expect = fb.matrix_meta(norms_as_of=b.train_end, boundaries=b,
+                            min_coverage=args.min_coverage)
     if args.rebuild or not cache.exists():
         rows = fb.build_all(conn, norms_as_of=b.train_end,
                             min_coverage=args.min_coverage)
         df = fb.to_frame(rows)
-        df.to_parquet(cache, index=False)
+        fb.write_matrix(df, cache, expect)
     else:
-        df = pd.read_parquet(cache)
+        try:
+            df, _ = fb.read_matrix(cache, expect=expect)
+        except fb.MatrixMismatch as e:
+            print(f"\n{e}")
+            return 1
         print(f"  reusing {cache.name} ({len(df):,} rows) -- --rebuild to refresh")
 
     # Rebuild the exact norms the matrix was built with, so inference can
@@ -252,6 +405,9 @@ def main(argv=None) -> int:
     prior_used = _temporal.population_win_rate(conn, b.train_end)
 
     df = split.apply(df, b).sort_values("started_at").reset_index(drop=True)
+    # Defence in depth: build_all never emits a holdout row, but a matrix is a
+    # file and files outlive the code that wrote them.
+    holdout.assert_development(df["started_at"], "feature-matrix row")
     # The crawler collects the same match via several players, so duplicates
     # across splits are a live risk rather than a theoretical one.
     before = len(df)
@@ -271,48 +427,69 @@ def main(argv=None) -> int:
     print(f"\n  {len(cols)} features | train {len(tr):,} | val {len(va):,} "
           f"| test {len(te):,}")
 
-    results = []
-    # Test-set probabilities by result name, so the report can describe the
-    # model that ships. The reliability table was once drawn from the
-    # calibrated gradient booster whatever was selected.
-    probs: dict[str, np.ndarray] = {}
+    # Every model is scored twice: on validation, where the shipped model is
+    # chosen, and on test, which is reported and never consulted to choose.
+    # Selection used to read the test list -- the test slice was choosing the
+    # model whose test score was then published.
+    results, val_results = [], []
+    probs: dict[str, np.ndarray] = {}         # test probabilities, by name
+    val_probs: dict[str, np.ndarray] = {}
 
-    def record(name: str, p) -> None:
-        probs[name] = np.asarray(p, dtype=float)
+    def record(name: str, p_val, p_test) -> None:
+        val_probs[name] = np.asarray(p_val, dtype=float)
+        probs[name] = np.asarray(p_test, dtype=float)
+        val_results.append(evaluate.score(name, yva, val_probs[name]))
         results.append(evaluate.score(name, yte, probs[name]))
 
     # --- 2. baselines -----------------------------------------------
     for name, fn in baselines.fitted(tr).items():
-        record(name, fn(te))
+        record(name, fn(va), fn(te))
 
     # --- 3. logistic ------------------------------------------------
     lr = fit_logistic(Xtr, ytr)
     p_lr_va = lr.predict_proba(Xva)[:, 1]
     p_lr_te = lr.predict_proba(Xte)[:, 1]
-    record("logistic regression", p_lr_te)
+    record("logistic regression", p_lr_va, p_lr_te)
     p_lr_cal, (lr_method, _) = calibrate(p_lr_va, yva, p_lr_te)
-    record(f"logistic + {lr_method}", p_lr_cal)
+    if lr_method != "none":      # "none" would only repeat the row above
+        record(f"logistic + {lr_method}",
+               cross_fit(p_lr_va, yva, _calibrator(lr_method)), p_lr_cal)
 
     # --- 4. gradient boosting ---------------------------------------
+    # Early-stopped on validation, so its validation score is mildly
+    # optimistic. Not cross-fitted (that would mean refitting the booster
+    # per fold); disclosed instead, and the one-standard-error rule's
+    # preference for simpler models works against it.
     gbm = fit_gbm(Xtr, ytr, Xva, yva)
     p_gb_va = gbm.predict_proba(Xva)[:, 1]
     p_gb_te = gbm.predict_proba(Xte)[:, 1]
-    record("gradient boosting", p_gb_te)
-    p_gb_cal, (gb_method, iso) = calibrate(p_gb_va, yva, p_gb_te)
-    record(f"gbm + {gb_method}", p_gb_cal)
+    record("gradient boosting", p_gb_va, p_gb_te)
+    p_gb_cal, (gb_method, _) = calibrate(p_gb_va, yva, p_gb_te)
+    if gb_method != "none":
+        record(f"gbm + {gb_method}",
+               cross_fit(p_gb_va, yva, _calibrator(gb_method)), p_gb_cal)
 
     # --- 4b. margin regression ---------------------------------------
     m_tr = tr["margin"].to_numpy(float)
     m_va = va["margin"].to_numpy(float)
     reg, link, p_mg_te = fit_margin_model(Xtr, m_tr, Xva, m_va, Xte, yva)
-    record("margin regression", p_mg_te)
+    # The link is fitted on validation, so its validation score is cross-fit.
+    p_mg_va = cross_fit(reg.predict(Xva), yva, _margin_link_fit)
+    record("margin regression", p_mg_va, p_mg_te)
 
     # Averaging two models that make different mistakes usually beats both.
-    record("logistic + margin blend", 0.5 * p_lr_te + 0.5 * p_mg_te)
+    record("logistic + margin blend", 0.5 * p_lr_va + 0.5 * p_mg_va,
+           0.5 * p_lr_te + 0.5 * p_mg_te)
 
     # --- 5. report ---------------------------------------------------
     print("\n" + "=" * 68)
-    print("TEST SET RESULTS  (touched once)")
+    print("VALIDATION RESULTS  (where the shipped model is chosen)")
+    print("=" * 68)
+    print(evaluate.header())
+    for r in sorted(val_results, key=lambda r: r.log_loss):
+        print(r.row())
+    print("\n" + "=" * 68)
+    print("TEST SET RESULTS  (touched once; reported, never used to choose)")
     print("=" * 68)
     print(evaluate.header())
     for r in sorted(results, key=lambda r: r.log_loss):
@@ -321,14 +498,12 @@ def main(argv=None) -> int:
     rank = next(r for r in results if r.name == "avg rank (fitted)")
     best = min(results, key=lambda r: r.log_loss)
     ci = evaluate.confidence_interval(best.accuracy, best.n)
-    print(f"\n  best by log loss: {best.name}")
+    print(f"\n  lowest test log loss: {best.name}")
     print(f"  accuracy {best.accuracy*100:.1f}% +/- {ci*100:.1f}%  "
           f"(95% CI, n={best.n:,})")
     print(f"  rank baseline    {rank.accuracy*100:.1f}%")
     beat = best.log_loss < rank.log_loss
     print(f"  beats rank baseline on log loss: {'YES' if beat else 'NO'}")
-    if best.auc > 0.75:
-        print("\n  !! AUC above 0.75 -- assume leakage and investigate. !!")
 
     # --- 5b. coverage strata -----------------------------------------
     # How many of the ten players we actually knew about matters more than
@@ -345,15 +520,25 @@ def main(argv=None) -> int:
         print(f"    {label:>10} {sc.n:>7,} {sc.log_loss:>9.4f} "
               f"{sc.auc:>7.3f} {sc.accuracy*100:>7.1f}%")
 
-    # --- 6. leakage check --------------------------------------------
-    shuf = shuffled_target_check(Xtr, ytr, Xte, yte)
-    clean = shuf["sigmas_from_chance"] < 3.0 and shuf["draws_over_threshold"] == 0
-    print(f"\n  shuffled-target ({shuf['draws']} draws): "
+    # --- 6. leakage checks: refuse, do not warn -----------------------
+    # On validation, like everything else that decides anything. A failing
+    # check used to print "LEAK -- INVESTIGATE" and then write the bundle
+    # anyway; now nothing is written.
+    shuf = shuffled_target_check(Xtr, ytr, Xva, yva)
+    clean = shuffled_clean(shuf)
+    print(f"\n  shuffled-target on validation ({shuf['draws']} draws): "
           f"mean AUC {shuf['mean']:.4f} +/- {shuf['std']:.4f}, "
           f"range {shuf['min']:.3f}-{shuf['max']:.3f}")
     print(f"    {shuf['sigmas_from_chance']:.1f} sigma from chance, "
           f"{shuf['draws_over_threshold']}/{shuf['draws']} over 0.55 -> "
-          f"{'OK' if clean else 'LEAK -- INVESTIGATE'}")
+          f"{'OK' if clean else 'LEAK'}")
+    refused = leak_failures(shuf, {"validation": val_results, "test": results})
+    if refused:
+        print("\n  REFUSED -- nothing written. Assume leakage and investigate:")
+        for reason in refused:
+            print(f"    - {reason}")
+        return 2
+
     # --- 7. choose what to ship, then persist -------------------------
     # Ship the SIMPLEST model within one standard error of the best, not
     # whichever happened to win. Consecutive runs crowned "logistic + margin
@@ -363,15 +548,38 @@ def main(argv=None) -> int:
     # standard remedy and it also happens to ship the model that is easier to
     # explain and cheaper to run live.
     #
-    # Decided *before* results.json is written, because the report needs to
-    # mark which model actually ships. It is routinely not the top row, and a
-    # README that bolds the lowest log loss while the bundle serves something
-    # else is quietly telling the reader the wrong thing.
-    se = evaluate.log_loss_standard_error(yte, p_lr_te)
-    ranked = sorted(results, key=lambda r: r.log_loss)
-    threshold = ranked[0].log_loss + se
-    eligible = [r for r in ranked if r.log_loss <= threshold]
-    winner_name = min(eligible, key=lambda r: COMPLEXITY.get(r.name, 99)).name
+    # On validation only: the best model, its standard error and the tied set
+    # are all validation quantities. Decided *before* results.json is written,
+    # because the report needs to mark which model actually ships.
+    assert all(r.n == len(va) for r in val_results), "selection must see validation"
+    # Only what could ship and that the gate would accept: servable from the
+    # bundle, and mirror-symmetric under the gate's own rule. The one-SE rule
+    # used to pick a baseline (one feature, with an intercept) that the gate
+    # then failed on symmetry.
+    estimators = {"logistic": lr, "gbm": gbm, "margin_reg": reg,
+                  "margin_link": link}
+    fitted_baselines = baselines.fitted(tr)
+    for bname in fitted_baselines:
+        if bname != "coin flip":
+            estimators[bname] = fitted_baselines[bname]
+    shippable, mirror_of = [], {}
+    for r in val_results:
+        if not serving.servable(r.name, estimators):
+            continue
+        err = mirror_error({"estimators": estimators, "best": r.name,
+                            "columns": cols}, va)
+        mirror_of[r.name] = err
+        if err < MIRROR_TOLERANCE or r.name in MIRROR_EXEMPT:
+            shippable.append(r)
+    print("\n  mirror error on validation: " + ", ".join(
+        f"{k} {v:.1e}" for k, v in mirror_of.items()))
+    if not shippable:
+        print("\n  REFUSED -- no servable model is mirror-symmetric")
+        return 2
+    best_val = min(shippable, key=lambda r: r.log_loss)
+    se, se_kind = selection_se(yva, val_probs[best_val.name],
+                               va["started_at"].to_numpy())
+    winner_name, eligible = choose_model(shippable, se)
 
     out = REPORTS
     out.mkdir(exist_ok=True)
@@ -379,10 +587,16 @@ def main(argv=None) -> int:
         "n_train": len(tr), "n_val": len(va), "n_test": len(te),
         "n_features": len(cols),
         "shipped": winner_name,
+        "selected_on": "validation",
         "log_loss_se": se,
+        "log_loss_se_kind": se_kind,
         "n_tied": len(eligible),
-        "shuffled": shuf,
+        "shippable": [r.name for r in shippable],
+        "mirror_error_validation": mirror_of,
+        "leak_ceiling_auc": LEAK_CEILING_AUC,
+        "shuffled": {**shuf, "slice": "validation"},
         "results": [r.__dict__ for r in results],
+        "validation": [r.__dict__ for r in val_results],
         "coverage_strata": [r.__dict__ for r in strata],
         "reliability": evaluate.reliability_table(yte, probs[winner_name]),
     }, indent=2), encoding="utf-8")
@@ -400,22 +614,18 @@ def main(argv=None) -> int:
     models = s.models_path
     models.mkdir(exist_ok=True)
 
-    print(f"\n  log-loss standard error {se:.4f}; "
+    print(f"\n  validation log-loss standard error {se:.4f}; "
           f"{len(eligible)} model(s) statistically tied")
     print(f"  shipping the simplest of them: {winner_name}")
     # Baselines are shippable models too. The one-standard-error rule can
     # legitimately choose one -- and did -- so the bundle has to be able to
     # serve it rather than silently falling back to something else.
-    estimators = {"logistic": lr, "gbm": gbm, "margin_reg": reg,
-                  "margin_link": link}
-    fitted_baselines = baselines.fitted(tr)
-    for bname in fitted_baselines:
-        if bname != "coin flip":
-            estimators[bname] = fitted_baselines[bname]
     if not serving.servable(winner_name, estimators):
         raise RuntimeError(
             f"selected {winner_name!r} but it is not in the persisted "
             f"estimators; the live path could not serve it")
+
+    mirror_va = mirror_of[winner_name]
 
     joblib.dump({
         "estimators": estimators,
@@ -425,7 +635,22 @@ def main(argv=None) -> int:
         "prior_rate": prior_used,
         "roles": reference.agent_roles(conn),
         "norms_as_of": b.train_end,
+        "epoch": holdout.EPOCH,
+        "boundaries": {"train_end": b.train_end, "val_end": b.val_end,
+                       "development_end": b.development_end},
+        # What each slice held at this run: the boundaries are fixed, the
+        # matches inside them can grow with backfill.
+        "slices": split.slice_digests(df, b),
+        # The truth about what ships, measured rather than declared:
+        # tools/gate.py re-measures it and takes exemptions only from its own
+        # allow-list, never from the bundle.
+        "symmetric": mirror_va < MIRROR_TOLERANCE,
+        "mirror_error_validation": mirror_va,
+        "fitted_on_validation": [c for c in serving.COMPONENTS.get(winner_name, ())
+                                 if c in VALIDATION_FITTED],
+        "min_coverage": args.min_coverage,
         "metrics": {r.name: r.__dict__ for r in results},
+        "validation_metrics": {r.name: r.__dict__ for r in val_results},
     }, models / "model.joblib")
     print(f"  wrote {models / 'model.joblib'}  (best: {winner_name})")
 

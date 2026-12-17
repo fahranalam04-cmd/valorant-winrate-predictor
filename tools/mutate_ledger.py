@@ -1,0 +1,358 @@
+"""Prove a ledger guard guards: remove the fix, watch the guard fail, restore.
+
+    python tools/mutate_ledger.py              # run every mutation, print results
+    python tools/mutate_ledger.py B1 H3        # just these
+    python tools/mutate_ledger.py --record     # also write results to the ledger
+    python tools/mutate_ledger.py --dry-run    # check each snippet is present
+
+A guard that stays green with its fix removed is not guarding anything, and
+the ledger would say "guarded" anyway. Each entry below names one source edit
+that undoes (or disables) the recorded fix and the ledger guard that should
+catch it.
+
+**Never in the working tree.** The repository (tracked and untracked files,
+not ignored ones -- so never .env) is copied to a fresh temporary directory
+outside it, and every mutation is applied and tested there; the copy is
+deleted at the end. A mutant cannot be left behind in your checkout, whatever
+crashes. Pointing --tree at the working tree, or anywhere inside it, is
+refused. Before the mutations, the copy is checked: `valwr` must import from
+the copy (not the editable install's checkout), and each guard must pass
+UNmutated there -- a red only counts against a green control.
+
+The outcome is printed. With --record it is also written to
+reports/failure_ledger.json as `mutation_verified` (true only if the guard
+FAILED, not if it errored on collection or skipped) and `mutation` (what was
+removed), and docs/FAILURES.md is regenerated -- the one write to the working
+tree, and only when asked for.
+
+Runs one guard at a time, never in parallel. Uses fixtures only, like the
+suite: no mutation touches the real database.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# id -> (file, exact text, replacement, what the mutation removes)
+MUTATIONS: dict[str, tuple[str, str, str, str]] = {
+    "B1": ("valwr/model/train.py",
+           "winner_name, eligible = choose_model(shippable, se)",
+           "winner_name, eligible = choose_model([r for r in results if r.name in "
+           "{x.name for x in shippable}], se)",
+           "selection handed the test-slice scores"),
+    "B2": ("valwr/model/split.py",
+           "m.winner IN ('Blue','Red') AND m.mode = 'competitive' ",
+           "m.winner IN ('Blue','Red') ",
+           "competitive-only filter dropped from TARGET_SQL"),
+    "B3a": ("valwr/model/train.py",
+            'return shuf["sigmas_from_chance"] < 3.0 and shuf["draws_over_threshold"] == 0',
+            "return True",
+            "shuffled-target check always reported clean"),
+    "B3b": ("valwr/model/train.py",
+            "            if r.auc > LEAK_CEILING_AUC:",
+            "            if r.auc > 1.0:",
+            "AUC ceiling comparison disabled"),
+    "B4": ("valwr/features/build.py",
+           "    off = {k: (meta.get(k), expect.get(k)) for k in MATRIX_IDENTITY\n"
+           "           if meta.get(k) != expect.get(k)}",
+           "    off = {}",
+           "matrix identity comparison removed"),
+    "G4": ("valwr/features/build.py",
+           '"target_version", "min_coverage")',
+           '"target_version")',
+           "min_coverage removed from the matrix identity"),
+    "B5b": ("valwr/model/train.py",
+            "    missing = reference.agents_without_role(conn)\n    if missing:",
+            "    missing = reference.agents_without_role(conn)\n    if False:",
+            "no-role agent refusal disabled"),
+    "B6": ("tools/experiments.py",
+           "    if len(t) and int(t.max()) >= val_end:",
+           "    if False:",
+           "validation-row assertion disabled"),
+    "H1": ("valwr/features/build.py",
+           'f"SELECT m.* FROM matches m WHERE {TARGET_SQL} AND m.started_at < ? "',
+           'f"SELECT m.* FROM matches m WHERE {TARGET_SQL} AND m.started_at < ? + 1e12 "',
+           "build_all's development bound lifted"),
+    "H2": ("valwr/model/split.py",
+           '"AND m.started_at < ?", (DEVELOPMENT_END,)).fetchone()[0]',
+           '"AND m.started_at < ? + 1e12", (DEVELOPMENT_END,)).fetchone()[0]',
+           "split.compute's development bound lifted"),
+    "H3": ("valwr/model/holdout.py",
+           '"{t}.match_id AND m.started_at < " + str(DEVELOPMENT_END) + ")")',
+           '"{t}.match_id)")',
+           "child tables no longer filtered to development matches"),
+    "H9": ("tools/score_holdout.py",
+           "        out[why] = out.get(why, 0) + 1",
+           "        pass",
+           "dropped frozen ids no longer counted"),
+    "H10": ("valwr/model/holdout.py",
+            "            if arg1 in _DENIED:",
+            '            if db == "main" and arg1 in _DENIED:',
+            "denied tables readable when SQLite names no database (count(*))"),
+    "H11": ("valwr/model/holdout.py",
+            '    "match_players": ("SELECT * FROM main.match_players mp WHERE "\n'
+            '                      + _PARENT_DEV.format(t="mp")),',
+            '    "match_players": ("SELECT * FROM main.match_players mp WHERE "\n'
+            '                      "mp.started_at < " + str(DEVELOPMENT_END)),',
+            "match_players filtered by its own timestamp again"),
+    "H12": ("tools/experiments.py",
+            "from valwr.model.holdout import open_development\n",
+            "from valwr.model.holdout import open_development, open_serving\n",
+            "analysis code importing the unrestricted connection"),
+    "S1": ("valwr/model/split.py",
+           "    return Boundaries(train_end=TRAIN_END, val_end=VAL_END, n_matches=n,",
+           "    return Boundaries(train_end=TRAIN_END - n, val_end=VAL_END, n_matches=n,",
+           "split boundaries derived from the data again"),
+    "G5": ("valwr/model/evaluate.py",
+           "    both = [s for s in (se_day, se_block) if np.isfinite(s)]",
+           "    both = [s for s in (se_day,) if np.isfinite(s)]",
+           "the 7-day block SE dropped from the gate"),
+    "G6": ("tools/gate.py",
+           "          and positive >= MIN_QUARTERS_POSITIVE)",
+           "          )",
+           "the quarters requirement removed"),
+    "G7": ("tools/gate.py",
+           "    drop_c, drop_i = len(va) - len(both), len(inc_va) - len(both)",
+           "    drop_c, drop_i = 0, 0",
+           "dropped validation ids no longer reported"),
+    "G8": ("tools/gate.py",
+           '    with open(ledger, "a", encoding="utf-8") as f:',
+           '    with open(ledger.with_suffix(".lost"), "a", encoding="utf-8") as f:',
+           "gate runs no longer reach the ledger"),
+    "T1": ("valwr/model/train.py",
+           "        if err < MIRROR_TOLERANCE or r.name in MIRROR_EXEMPT:",
+           "        if True:",
+           "train's selection ignores the mirror rule"),
+    "L1": ("test/test_failure_ledger.py",
+           '        if f["status"] in ("guarded", "partial") and got != "passed":',
+           "        if False:",
+           "guarded-but-red entries no longer caught"),
+    "H4": ("tools/improve.py",
+           "    conn = open_development(s.database_path)\n",
+           "    conn = __import__('valwr.store.schema').store.schema.connect(s.database_path)\n",
+           "improve.py opening the database directly"),
+    "H6": ("valwr/model/holdout.py",
+           "    if ids_digest(ids) != CONFIRMATION_IDS_SHA256:",
+           "    if False:",
+           "frozen confirmation list no longer checked against its hash"),
+    "H7": ("tools/score_holdout.py",
+           "    except Exception as e:\n        holdout.append_result(look, {",
+           "    except ZeroDivisionError as e:\n        raise\n        holdout.append_result(look, {",
+           "exception path no longer ledgered"),
+    "H8": ("tools/score_holdout.py",
+           "    if not real_ledger and db_path.resolve() == s.database_path.resolve():",
+           "    if False:",
+           "configured-database ledger check removed"),
+    "G1": ("tools/gate.py",
+           '    exempt = MIRROR_EXEMPT.get(cand["best"])',
+           '    exempt = cand.get("mirror_exempt")',
+           "mirror exemption read from the candidate again"),
+    "G2": ("valwr/model/train.py",
+           'VALIDATION_FITTED = frozenset({"gbm", "margin_link"})',
+           'VALIDATION_FITTED = frozenset({"gbm"})',
+           "the margin link no longer listed as validation-fitted"),
+    "G3": ("tools/gate.py",
+           "    if isinstance(owner, FittedBaseline):",
+           "    if False:",
+           "baseline learner not refitted by the shuffle check"),
+    "F16": ("valwr/model/train.py",
+            "    method = min(CALIBRATION_METHODS, key=lambda m: oof[m])",
+            '    method = "isotonic"',
+            "calibration hard-wired to isotonic"),
+    "F19": ("valwr/features/build.py",
+            "    norms = build_norms(conn, norms_as_of)",
+            "    norms = build_norms(conn, norms_as_of + 10 ** 7)",
+            "norms fitted past the training cutoff"),
+    "F44": ("valwr/dash/server.py",
+            '"Cache-Control": "no-store, max-age=0",',
+            '"Cache-Control": "max-age=3600",',
+            "dashboard page cacheable again"),
+    "D2": ("tools/audit.py",
+           "    if not isinstance(blob, dict):\n        return False",
+           "    return False",
+           "empty-report detection disabled"),
+    "H13": ("valwr/model/holdout.py",
+            "        _refuse_cte(sql)\n        return super().execute(sql, *args, **kwargs)",
+            "        return super().execute(sql, *args, **kwargs)",
+            "the CTE refusal dropped from cursor.execute"),
+    "H14": ("valwr/model/holdout.py",
+            '    blobopen = _unavailable("blobopen")\n',
+            "    # blobopen left available\n",
+            "blobopen allowed on the development connection"),
+    "H15": ("valwr/model/holdout.py",
+            '    if result.get("status") != "scored":',
+            "    if False:",
+            "the epoch roll's status check removed"),
+    "H16": ("valwr/model/holdout.py",
+            '    "client_scores": (',
+            '    "client_scores_unused": (',
+            "client_scores left unshadowed"),
+    "H17": ("tools/build_role_index.py",
+            "from valwr.model import split\n",
+            "from valwr.model import split, train  # noqa: F401\n",
+            "a serving module importing training code"),
+    "S2": ("tools/score_holdout.py",
+           "            why = OTHER\n",
+           "            continue\n",
+           "unexplained drops no longer counted"),
+    "L2": ("test/test_failure_ledger.py",
+           "    if not not_collected:\n        wrong += [",
+           "    if False:\n        wrong += [",
+           "skipped guards on a full run no longer caught"),
+    "G9": ("tools/gate.py",
+           "    if last is None or last >= lo:",
+           "    if False:",
+           "the gate's train-slice record check removed"),
+    "G10": ("tools/gate.py",
+            "    if clash:",
+            "    if False:",
+            "the gate's target-agreement check removed"),
+    "D3": ("tools/gate.py",
+           'FALSE_PASS_COUNTS = {"independent days": 7,',
+           'FALSE_PASS_COUNTS = {"independent days": 8,',
+           "the gate's false-PASS count changed without the doc"),
+}
+
+# Guard node for an entry whose guard is parametrized, overriding the ledger's.
+NODES = {"H4": "test/test_holdout.py::test_every_entry_point_opens_the_development_connection"
+               "[tools/improve.py]"}
+
+
+def _ledger_module():
+    spec = importlib.util.spec_from_file_location("failure_ledger",
+                                                  ROOT / "tools" / "failure_ledger.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class LiveTree(Exception):
+    """Asked to mutate files in the working tree."""
+
+
+def check_tree(tree: Path) -> Path:
+    tree = Path(tree).resolve()
+    if tree == ROOT or ROOT in tree.parents:
+        raise LiveTree(f"{tree} is the working tree (or inside it); mutations "
+                       f"run only in a disposable copy")
+    return tree
+
+
+def make_copy() -> Path:
+    """Tracked and untracked-but-not-ignored files, copied outside the tree."""
+    files = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"],
+                           cwd=ROOT, capture_output=True, text=True,
+                           check=True).stdout.split("\0")
+    dest = Path(tempfile.mkdtemp(prefix="valwr-mutate-"))
+    for rel in filter(None, files):
+        src = ROOT / rel
+        if src.is_file():
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest / rel)
+    return check_tree(dest)
+
+
+def imports_from(tree: Path) -> Path:
+    out = subprocess.run([sys.executable, "-c", "import valwr; print(valwr.__file__)"],
+                         cwd=tree, capture_output=True, text=True, check=True)
+    return Path(out.stdout.strip()).resolve()
+
+
+def run_guard(node: str, tree: Path) -> tuple[str, str]:
+    """'failed', 'passed', 'skipped' or 'error', and the summary line."""
+    check_tree(tree)
+    p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                        "-x", node], cwd=tree, capture_output=True, text=True,
+                       timeout=900)
+    tail = (p.stdout.strip().splitlines() or [""])[-1]
+    if re.search(r"\b\d+ failed\b", tail):
+        return "failed", tail
+    if "error" in tail:
+        return "error", tail
+    if re.search(r"\b\d+ passed\b", tail):
+        return "passed", tail
+    return "skipped", tail
+
+
+def mutate(fid: str, guard: str, dry_run: bool, tree: Path) -> tuple[bool, str]:
+    rel, old, new, what = MUTATIONS[fid]
+    path = check_tree(tree) / rel
+    original = path.read_bytes()
+    text = original.decode("utf-8")
+    if "\r\n" in text:                        # a Windows checkout
+        old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
+    n = text.count(old)
+    if n == 0:
+        return False, f"snippet not found in {rel}"
+    if dry_run:
+        return True, f"{n} site(s) in {rel}"
+    node = NODES.get(fid, guard)
+    control, ctail = run_guard(node, tree)
+    if control != "passed":
+        return False, f"{what} ({rel}): control run not green ({control}) [{ctail}]"
+    try:
+        path.write_bytes(text.replace(old, new).encode("utf-8"))
+        outcome, tail = run_guard(node, tree)
+    finally:
+        path.write_bytes(original)
+    ok = outcome == "failed"
+    note = (f"{what} ({rel}): guard {'went red' if ok else outcome} [{tail}]")
+    return ok, note
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="mutate_ledger")
+    ap.add_argument("ids", nargs="*")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--record", action="store_true",
+                    help="write the outcomes into reports/failure_ledger.json")
+    ap.add_argument("--tree", default=None,
+                    help="an existing disposable copy to mutate (default: a "
+                         "fresh temporary copy, deleted afterwards)")
+    args = ap.parse_args(argv)
+    try:
+        tree = check_tree(Path(args.tree)) if args.tree else make_copy()
+    except LiveTree as e:
+        print(f"refused: {e}")
+        return 2
+    fresh = args.tree is None
+    try:
+        where = imports_from(tree)
+        if tree not in where.parents:
+            print(f"refused: valwr imports from {where}, not the copy at {tree}")
+            return 2
+        fl = _ledger_module()
+        ledger = fl.load(ROOT)
+        by = {f["id"]: f for f in ledger["failures"]}
+        bad = 0
+        for fid in args.ids or list(MUTATIONS):
+            ok, note = mutate(fid, by[fid]["guard"], args.dry_run, tree)
+            print(f"  {fid:<4} {'OK ' if ok else 'NO '} {note}", flush=True)
+            bad += not ok
+            if args.record and not args.dry_run:
+                by[fid]["mutation_verified"] = ok
+                by[fid]["mutation"] = note
+        if args.record and not args.dry_run:
+            (ROOT / fl.LEDGER).write_text(
+                json.dumps(ledger, indent=1, ensure_ascii=False) + "\n",
+                encoding="utf-8")
+            (ROOT / fl.DOC).write_text(fl.render(fl.load(ROOT)), encoding="utf-8",
+                                       newline="\n")
+        return 1 if bad else 0
+    finally:
+        if fresh:
+            shutil.rmtree(tree, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

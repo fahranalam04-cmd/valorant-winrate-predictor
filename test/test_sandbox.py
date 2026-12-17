@@ -50,6 +50,34 @@ def model(bundle):
     return pred.shipped(bundle)
 
 
+def _synthetic_bundle() -> dict:
+    """A bundle fitted by train.fit_logistic on random data, with empty norms.
+
+    Its coefficients mean nothing, but it is built by the same fitting and
+    explanation code the shipped model is, so the exactness tests below run
+    on a fresh clone and in CI, where models/ does not exist."""
+    import numpy as np
+
+    from valwr.features import build as fb
+    from valwr.model import train
+    from valwr.rating.normalize import Norms
+    cols = fb.feature_names()
+    rng = np.random.default_rng(0)
+    X = rng.normal(0.1, 1.0, size=(400, len(cols)))
+    return {"estimators": {"logistic": train.fit_logistic(X, rng.integers(0, 2, 400))},
+            "best": "logistic regression", "columns": cols, "norms": Norms(),
+            "prior_rate": 0.5, "roles": dict(world.FALLBACK_ROLES), "norms_as_of": 0}
+
+
+@pytest.fixture(scope="module", params=["trained", "synthetic"])
+def any_bundle(request):
+    """The trained bundle where there is one (skipped otherwise), and always
+    a synthetic one."""
+    if request.param == "trained":
+        return request.getfixturevalue("bundle")
+    return _synthetic_bundle()
+
+
 def sample_scenarios():
     return [scenarios.get(n) for n in SAMPLE]
 
@@ -198,7 +226,7 @@ def test_mirroring_negates_the_feature_vector_exactly(bundle):
         assert runner.antisymmetry_error(s, bundle) < 1e-9, s.name
 
 
-def test_mirrored_probabilities_sum_to_one(bundle, model):
+def test_mirrored_probabilities_sum_to_one(any_bundle):
     """Exactly, for the shipped model -- not to a tolerance.
 
     This used to allow 1e-3, because `StandardScaler` subtracted non-zero
@@ -209,14 +237,16 @@ def test_mirrored_probabilities_sum_to_one(bundle, model):
 
     The bound is deliberately tight. A loose one would silently accept a
     regression that reintroduced an intercept, which is precisely the change
-    this is here to catch.
+    this is here to catch. Run on the trained bundle and on a synthetic one
+    fitted by the same code, so it is enforced where models/ is absent too.
     """
+    model = pred.shipped(any_bundle)
     for s in sample_scenarios():
-        r = runner.run(s, model, bundle)
+        r = runner.run(s, model, any_bundle)
         assert r.mirror_error < 1e-12, f"{s.name}: {r.mirror_error}"
 
 
-def test_linear_contributions_reconstruct_the_logit(bundle):
+def test_linear_contributions_reconstruct_the_logit(any_bundle):
     """Every contribution summed must equal the model's own logit, exactly.
 
     With no intercept the decomposition is complete, so this is an equality
@@ -230,6 +260,7 @@ def test_linear_contributions_reconstruct_the_logit(bundle):
     plausible, and the whole suite stayed green while the reported factors
     described a model that was not running.
     """
+    bundle = any_bundle
     logistic = pred.predictors(bundle, "logistic")[0]
     for s in sample_scenarios():
         feats = runner.features_for(s, bundle)

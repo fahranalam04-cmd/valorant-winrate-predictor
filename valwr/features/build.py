@@ -126,7 +126,7 @@ def mirror(mf: MatchFeatures) -> MatchFeatures:
 def build_all(conn: sqlite3.Connection, *, norms_as_of: int,
               min_coverage: int = 0, limit: int | None = None,
               verbose: bool = True) -> list[MatchFeatures]:
-    """Build features for every resolved match.
+    """Build features for every eligible development match.
 
     `norms_as_of` is the train/validation boundary. Population norms and the
     shrinkage prior are fitted only on rows strictly before it, then frozen for
@@ -134,17 +134,32 @@ def build_all(conn: sqlite3.Connection, *, norms_as_of: int,
     would fit preprocessing on validation and test data before Phase 5 has even
     split the matrix.
 
+    Targets are `split.TARGET_SQL` (competitive, clean, exactly 5v5) and
+    strictly before `holdout.DEVELOPMENT_END`. Because every history query is
+    gated `started_at < as_of` and every target here starts before the
+    development end, no feature built by this function can read a row inside
+    either holdout -- asserted per match below rather than left implied.
+
     `min_coverage` filters on how many of the ten players have any prior
     history. A match where nobody is known contributes only population means
     and teaches the model nothing.
     """
+    from valwr.model.holdout import DEVELOPMENT_END, assert_development
+    from valwr.model.split import TARGET_SQL
+
+    if norms_as_of > DEVELOPMENT_END:
+        raise ValueError(
+            f"norms_as_of {norms_as_of} is past the development end "
+            f"{DEVELOPMENT_END}; norms and priors may not see the holdouts")
+
     matches = conn.execute(
-        "SELECT * FROM matches WHERE winner IN (?,?) ORDER BY started_at"
-        + (" LIMIT ?" if limit else ""),
-        (TEAM_A, TEAM_B, limit) if limit else (TEAM_A, TEAM_B),
+        f"SELECT m.* FROM matches m WHERE {TARGET_SQL} AND m.started_at < ? "
+        "ORDER BY m.started_at" + (" LIMIT ?" if limit else ""),
+        (DEVELOPMENT_END, limit) if limit else (DEVELOPMENT_END,),
     ).fetchall()
     if not matches:
         return []
+    assert_development([m["started_at"] for m in matches], "target match")
 
     norms = build_norms(conn, norms_as_of)
     prior_rate = temporal.population_win_rate(conn, norms_as_of)
@@ -152,7 +167,19 @@ def build_all(conn: sqlite3.Connection, *, norms_as_of: int,
     if verbose:
         print(f"  norms from {norms.rows_used:,} rows, "
               f"population win rate {prior_rate:.3f}")
+    return build_rows(conn, matches, norms, prior_rate, roles,
+                      min_coverage=min_coverage, verbose=verbose)
 
+
+def build_rows(conn: sqlite3.Connection, matches, norms: Norms,
+               prior_rate: float, roles: dict[str, str | None], *,
+               min_coverage: int = 0,
+               verbose: bool = True) -> list[MatchFeatures]:
+    """Features for the given match rows, with norms already fixed.
+
+    Split out of build_all so the holdout scorer builds its rows through the
+    same loop, with the bundle's frozen norms, rather than a copy of it.
+    """
     out, started, skipped = [], time.time(), 0
     for i, m in enumerate(matches, 1):
         rows = temporal.match_roster(conn, m["match_id"])
@@ -171,6 +198,105 @@ def build_all(conn: sqlite3.Connection, *, norms_as_of: int,
     return out
 
 
+# --- the matrix on disk, and what it was built with -----------------------
+#
+# features.parquet is reused between runs to save a long rebuild, and nothing
+# tied it to the norms and split it was built at: a matrix from one build
+# could be sliced with another build's boundaries and scored by a model whose
+# norms it never saw, and every number would still look plausible. The build
+# parameters now travel inside the parquet's own schema metadata, and readers
+# refuse a matrix whose parameters are absent or differ from what they expect.
+
+MATRIX_META_KEY = b"valwr.matrix"
+# Compared by readers, all of them: a matrix differs if any one differs. The
+# coverage sweep's matrix is built at 0 and is read expecting 0.
+MATRIX_IDENTITY = ("epoch", "norms_as_of", "train_end", "val_end",
+                   "development_end", "target_version", "min_coverage")
+
+
+class MatrixMismatch(RuntimeError):
+    """A feature matrix built with different parameters than its reader's."""
+
+
+def matrix_meta(*, norms_as_of: int, boundaries, min_coverage: int) -> dict:
+    from valwr.model.holdout import EPOCH
+    from valwr.model.split import TARGET_VERSION
+    return {"epoch": EPOCH, "norms_as_of": int(norms_as_of),
+            "train_end": int(boundaries.train_end),
+            "val_end": int(boundaries.val_end),
+            "development_end": int(boundaries.development_end),
+            "n_matches": int(boundaries.n_matches),
+            "target_version": TARGET_VERSION,
+            "min_coverage": int(min_coverage)}
+
+
+def expect_for_bundle(bundle: dict) -> dict:
+    """The matrix identity a bundle was trained on, under today's target and
+    development definitions -- so a bundle from before either changed finds
+    no matrix it can be scored on, rather than one that silently differs."""
+    from valwr.model.holdout import DEVELOPMENT_END
+    from valwr.model.split import TARGET_VERSION
+    b = bundle.get("boundaries") or {}
+    return {"epoch": bundle.get("epoch"), "norms_as_of": bundle.get("norms_as_of"),
+            "train_end": b.get("train_end"), "val_end": b.get("val_end"),
+            "development_end": DEVELOPMENT_END,
+            "target_version": TARGET_VERSION,
+            "min_coverage": bundle.get("min_coverage")}
+
+
+def write_matrix(df, path, meta: dict) -> None:
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    if {"match_id", "started_at"} <= set(df.columns) and "train_end" in meta:
+        # What each slice actually held: the boundaries are fixed, the
+        # matches inside them can grow when older history is backfilled.
+        from valwr.model import split
+        meta = {**meta, "slices": split.slice_digests(df, split.from_matrix(
+            {"n_matches": 0, "development_end": meta.get("development_end"),
+             **meta}))}
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    merged = dict(table.schema.metadata or {})
+    merged[MATRIX_META_KEY] = json.dumps(meta, sort_keys=True).encode("utf-8")
+    pq.write_table(table.replace_schema_metadata(merged), path)
+
+
+def read_matrix_meta(path) -> dict | None:
+    import json
+
+    import pyarrow.parquet as pq
+    raw = (pq.read_schema(path).metadata or {}).get(MATRIX_META_KEY)
+    return json.loads(raw) if raw else None
+
+
+def read_matrix(path, expect: dict):
+    """(frame, metadata) for a matrix written by write_matrix.
+
+    Every key in MATRIX_IDENTITY must match `expect`, and a matrix with no
+    metadata at all -- one written before this existed -- is refused too.
+    `expect` is required: a reader with nothing to compare against is exactly
+    the reader that pairs a matrix with the wrong build.
+    """
+    if not Path(path).exists():
+        raise MatrixMismatch(f"{Path(path).name} does not exist; build it first")
+    import pandas as pd
+    meta = read_matrix_meta(path)
+    if meta is None:
+        raise MatrixMismatch(
+            f"{Path(path).name} records no build parameters; rebuild it "
+            f"(python -m valwr.model.train --rebuild)")
+    off = {k: (meta.get(k), expect.get(k)) for k in MATRIX_IDENTITY
+           if meta.get(k) != expect.get(k)}
+    if off:
+        detail = ", ".join(f"{k} {a} != expected {b}"
+                           for k, (a, b) in off.items())
+        raise MatrixMismatch(
+            f"{Path(path).name} was built with different parameters "
+            f"({detail}); rebuild it (--rebuild)")
+    return pd.read_parquet(path), meta
+
+
 def to_frame(rows: list[MatchFeatures]):
     import pandas as pd
     recs = []
@@ -186,7 +312,6 @@ def to_frame(rows: list[MatchFeatures]):
 def main(argv=None) -> int:
     import argparse
     from valwr import config
-    from valwr.store import schema
 
     ap = argparse.ArgumentParser(prog="valwr.features.build")
     ap.add_argument("--min-coverage", type=int, default=5,
@@ -206,8 +331,12 @@ def main(argv=None) -> int:
     )
     args = ap.parse_args(argv)
 
+    from valwr.model import split
+
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    from valwr.model.holdout import open_development
+    conn = open_development(s.database_path)
+    b = split.compute(conn)
     rows = build_all(
         conn,
         norms_as_of=args.norms_as_of,
@@ -222,7 +351,9 @@ def main(argv=None) -> int:
     # --out was accepted and then ignored here, so anyone passing it got the
     # default location and no warning.
     out = Path(args.out) if args.out else s.database_path.parent / "features.parquet"
-    df.to_parquet(out, index=False)
+    write_matrix(df, out, matrix_meta(norms_as_of=args.norms_as_of,
+                                      boundaries=b,
+                                      min_coverage=args.min_coverage))
     print(f"\nwrote {out}  {df.shape[0]:,} rows x {df.shape[1]} cols")
     print(f"target balance: {df['target'].mean():.3f}  (0.5 = balanced)")
     miss = df.isna().mean().sort_values(ascending=False)

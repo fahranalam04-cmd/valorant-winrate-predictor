@@ -28,14 +28,14 @@ import time
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 sys.path.insert(0, ".")
 
 from valwr import config
-from valwr.model import evaluate, split, strength
+from valwr.features import build as fb
+from valwr.model import evaluate, holdout, split, strength
 from valwr.model.train import RANDOM_STATE, feature_columns, fit_gbm, fit_logistic
-from valwr.store import schema
+from valwr.model.holdout import open_development
 
 JSON_OUT = Path(__file__).resolve().parent.parent / "reports" / "experiments.json"
 
@@ -119,11 +119,12 @@ def fit_with_intercept(X, y):
 
 
 def load_rosters(conn) -> dict:
-    """match_id -> (blue puuids, red puuids) for every resolved match."""
+    """match_id -> (blue puuids, red puuids) for every eligible development match."""
     rows = conn.execute(
         "SELECT mp.match_id AS match_id, mp.puuid AS puuid, mp.team AS team "
         "FROM match_players mp JOIN matches m ON m.match_id = mp.match_id "
-        "WHERE m.winner IN ('Blue','Red')").fetchall()
+        f"WHERE {split.TARGET_SQL} AND m.started_at < ?",
+        (holdout.DEVELOPMENT_END,)).fetchall()
     out: dict = {}
     for r in rows:
         pair = out.setdefault(r["match_id"], ([], []))
@@ -176,30 +177,45 @@ def expanding_bt(conn, rosters, tr, quantiles=(0.40, 0.55, 0.70, 0.85), *,
     return sub, sums, maxs
 
 
-def matrix_boundaries(df) -> split.Boundaries:
-    """A 70/15/15 time split over the matrix itself, not over the database.
+def matrix_split(df, meta: dict):
+    """Slice a matrix with the boundaries it was BUILT at, read from its file.
 
-    `split.compute` reads every resolved match in the database, and the crawler
-    is still adding them. Re-deriving boundaries now puts almost the whole
-    parquet before the newer train_end -- measured 18,652 train against 738
-    validation, which inflates the standard error to 0.0042 and makes any
-    candidate unfalsifiable.
-
-    The matrix cannot be rebuilt to match the database without also rebuilding
-    the norms it was made with, so for an internal comparison the honest split
-    is the one taken over the rows actually present. Every candidate sees the
-    same split, which is what the comparison needs; the absolute numbers are
-    therefore close to, but not identical to, the README's.
+    This used to re-split the parquet 70/15/15 over its own rows, because
+    re-deriving the split from the growing database had put almost the whole
+    matrix in train. That fixed the drift but cut its own boundaries: the
+    "validation" rows were not the database split's validation rows, and
+    nothing bounded them by the split's val_end or by the holdout. The matrix
+    now records the split it was built with (features.build.write_matrix), and
+    that split is used as-is -- the norms the features carry were fitted at
+    the same boundary.
     """
-    t = np.sort(df["started_at"].to_numpy())
-    return split.Boundaries(
-        train_end=int(t[int(len(t) * split.TRAIN_FRAC)]),
-        val_end=int(t[int(len(t) * (split.TRAIN_FRAC + split.VAL_FRAC))]),
-        n_matches=len(t),
-    )
+    b = split.from_matrix(meta)
+    df = split.apply(df, b)
+    return df, b
 
 
-def coverage_sweep(path):
+def assert_validation_rows(va, val_end: int) -> None:
+    """Every validation row strictly before the split's val_end and the holdout.
+
+    Called on whatever an experiment is about to score. A failure means test
+    or holdout rows reached a comparison that is supposed to see neither.
+    """
+    t = va["started_at"].to_numpy()
+    if len(t) and int(t.max()) >= val_end:
+        raise AssertionError(
+            f"validation row at {int(t.max())} is at or after val_end {val_end}")
+    holdout.assert_development(t, "validation row")
+
+
+def load_matrix(path, expect: dict):
+    """A matrix and its split, refusing one built with other parameters."""
+    df, meta = fb.read_matrix(path, expect=expect)
+    df = df.sort_values("started_at").reset_index(drop=True)
+    df = df.drop_duplicates(subset="match_id", keep="first")
+    return matrix_split(df, meta)
+
+
+def coverage_sweep(path, expect: dict):
     """Does admitting low-coverage matches to TRAINING help?
 
     The evaluation set is held fixed at coverage >= 5 -- the population the
@@ -208,13 +224,11 @@ def coverage_sweep(path):
     make the log losses incomparable, which is the easy way to read a different
     denominator as a better model.
     """
-    df = pd.read_parquet(path).sort_values("started_at").reset_index(drop=True)
-    df = df.drop_duplicates(subset="match_id", keep="first")
-    b = matrix_boundaries(df)
-    df = split.apply(df, b)
+    df, b = load_matrix(path, {**expect, "min_coverage": 0})
     cols = feature_columns(df[df["coverage"] >= 5])
 
     va = df[(df["slice"] == "val") & (df["coverage"] >= 5)]
+    assert_validation_rows(va, b.val_end)
     Xva, yva = va[cols].to_numpy(float), va["target"].to_numpy(int)
 
     def fit_at(k):
@@ -251,20 +265,25 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
 
-    df = pd.read_parquet(s.database_path.parent / "features.parquet")
-    df = df.sort_values("started_at").reset_index(drop=True)
-    df = df.drop_duplicates(subset="match_id", keep="first")
-    b = matrix_boundaries(df)
-    df = split.apply(df, b)
+    db_split = split.compute(conn)
+    expect = fb.matrix_meta(norms_as_of=db_split.train_end, boundaries=db_split,
+                            min_coverage=5)
+    try:
+        df, b = load_matrix(s.database_path.parent / "features.parquet", expect)
+    except fb.MatrixMismatch as e:
+        print(f"  {e}")
+        return 1
     cols = feature_columns(df)
     tr = df[df["slice"] == "train"]
     va = df[df["slice"] == "val"]
+    assert_validation_rows(va, b.val_end)
     Xtr, ytr = tr[cols].to_numpy(float), tr["target"].to_numpy(int)
     Xva, yva = va[cols].to_numpy(float), va["target"].to_numpy(int)
     print(f"  {len(cols)} features | train {len(tr):,} | val {len(va):,} "
-          f"| test {(df['slice'] == 'test').sum():,} (held back)")
+          f"| test {(df['slice'] == 'test').sum():,} (held back) "
+          f"| holdout {(df['slice'] == 'holdout').sum():,} (never read)")
 
     # --- the incumbent, and the noise floor it is judged against -----
     # The incumbent is the shipped fit: symmetric, no intercept, no centring.
@@ -342,7 +361,10 @@ def main(argv=None) -> int:
     if args.coverage:
         path = s.database_path.parent / "features_cov0.parquet"
         if path.exists():
-            cov_led = coverage_sweep(path)
+            try:
+                cov_led = coverage_sweep(path, expect)
+            except fb.MatrixMismatch as e:
+                print(f"  (skipping coverage sweep: {e})")
         else:
             print(f"  (skipping coverage sweep: {path.name} not built)")
 

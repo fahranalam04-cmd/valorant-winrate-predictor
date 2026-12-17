@@ -82,7 +82,12 @@ def render(res: dict) -> str:
             f"**Bold is the shipped model.** {DISPLAY.get(shipped_name, shipped_name)} "
             f"is not the lowest log loss"
             + (f", but {tied} models finish within one standard error "
-               f"({se:.4f}) of the best" if se and tied else "")
+               f"({se:.4f}) of the best"
+               # Runs before selection moved to validation recorded no
+               # `selected_on`, and their tie was measured on test.
+               + (" on the validation slice, where the choice is made"
+                  if res.get("selected_on") == "validation" else "")
+               if se and tied else "")
             + ", and among those the simplest one ships. The ranking at the top "
               "of this table flips between runs, because the gaps are smaller "
               "than the noise.",
