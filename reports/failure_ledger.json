@@ -400,7 +400,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "dashboard page cacheable again (valwr/dash/server.py): guard went red [1 failed in 1.30s]"
+   "mutation": "dashboard page cacheable again (valwr/dash/server.py): guard went red [1 failed in 1.36s]"
   },
   {
    "id": "F45",
@@ -1009,7 +1009,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "look numbers no longer checked before a look is added (valwr/model/holdout.py): guard went red [1 failed in 0.86s]"
+   "mutation": "look numbers no longer checked before a look is added (valwr/model/holdout.py): guard went red [1 failed in 1.79s]"
   },
   {
    "id": "G11",
@@ -1087,6 +1087,514 @@
    "enforcement": "pytest",
    "mutation_verified": true,
    "mutation": "duplicated (match_id, round_no) no longer refused (valwr/inmatch/features.py): guard went red [1 failed in 0.71s]"
+  },
+  {
+   "id": "P1",
+   "what": "A candidate feature (raw_party_shift_mean) read the target roster's party ids, which the live path does not have: train/serve skew.",
+   "evidence": "valwr/features/candidates.py::match_values",
+   "guard": "test/test_candidate_features.py::test_no_candidate_reads_the_target_roster_party",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "a candidate column reads the target roster's party ids again (valwr/features/build.py): guard went red [1 failed in 6.11s]"
+  },
+  {
+   "id": "P2a",
+   "what": "A training run given only --reports counted as a production run and overwrote the shipped model.",
+   "evidence": "valwr/model/train.py::main",
+   "guard": "test/test_eval_guards.py::test_a_trial_run_writes_only_where_it_is_told",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "--reports alone no longer marks a trial run (valwr/model/train.py): guard went red [1 failed, 1 warning in 4.09s]"
+  },
+  {
+   "id": "P2b",
+   "what": "A trial run wrote its results.json into the committed reports/ directory.",
+   "evidence": "valwr/model/train.py::main",
+   "guard": "test/test_eval_guards.py::test_a_trial_run_writes_only_where_it_is_told",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "a trial's results.json written to reports/ again (valwr/model/train.py): guard went red [1 failed, 1 warning in 4.18s]"
+  },
+  {
+   "id": "P2c",
+   "what": "A directory holding the shipped bundle was only recognised at its configured path, so a trial could overwrite it elsewhere.",
+   "evidence": "valwr/model/train.py::trial_models_refusal",
+   "guard": "test/test_eval_guards.py::test_a_directory_holding_the_shipped_bundle_is_refused_wherever_it_is",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "shipped bundle no longer recognised by its manifest sha256 (valwr/model/train.py): guard went red [1 failed in 1.75s]"
+  },
+  {
+   "id": "P2d",
+   "what": "A trial run could rewrite the shipped feature matrix.",
+   "evidence": "valwr/model/train.py::main",
+   "guard": "test/test_eval_guards.py::test_a_trial_run_writes_only_where_it_is_told",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "a trial may rewrite the shipped feature matrix (valwr/model/train.py): guard went red [1 failed, 1 warning in 4.14s]"
+  },
+  {
+   "id": "P3",
+   "what": "Clearing the lobby cache at its cap refetched only the lobbies that were missing, so already-cached lobbies came back None and values depended on build order.",
+   "evidence": "valwr/features/candidates.py::_lobbies",
+   "guard": "test/test_candidate_features.py::test_a_cache_cleared_at_its_cap_refetches_everything_wanted",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "after a cap clear only the previously missing lobbies are refetched (valwr/features/candidates.py): guard went red [1 failed in 0.94s]"
+  },
+  {
+   "id": "P4a",
+   "what": "A resumed chunked feature build accepted a database that had changed since the first chunk.",
+   "evidence": "valwr/features/build.py::_build_chunked",
+   "guard": "test/test_candidate_features.py::test_a_resume_after_the_database_changed_is_refused",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "resume no longer compares the database fingerprint (valwr/features/build.py): guard went red [1 failed in 1.79s]"
+  },
+  {
+   "id": "P4b",
+   "what": "A resumed chunked feature build accepted chunks written by different feature code.",
+   "evidence": "valwr/features/build.py::_build_chunked",
+   "guard": "test/test_candidate_features.py::test_a_resume_with_other_code_or_norms_is_refused",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "resume no longer compares the code digest (valwr/features/build.py): guard went red [1 failed in 1.74s]"
+  },
+  {
+   "id": "P4c",
+   "what": "A resumed chunked feature build accepted chunks built with different fitted norms, prior or roles.",
+   "evidence": "valwr/features/build.py::_build_chunked",
+   "guard": "test/test_candidate_features.py::test_a_resume_with_other_code_or_norms_is_refused",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "resume no longer compares the fitted norms/prior/roles (valwr/features/build.py): guard went red [1 failed in 1.76s]"
+  },
+  {
+   "id": "P5",
+   "what": "train accepted a feature matrix built by older feature code: the matrix carried no code digest.",
+   "evidence": "valwr/model/train.py::main; valwr/features/build.py::code_digest",
+   "guard": "test/test_eval_guards.py::test_a_matrix_built_by_other_code_is_refused_unless_overridden",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "train accepts a matrix built by other code (valwr/model/train.py): guard went red [1 failed, 1 warning in 4.14s]"
+  },
+  {
+   "id": "P6",
+   "what": "Assumption: match_players.tier on the target row is the rank entering the match, not leaving it. If it included the match's result, every tier feature would leak the outcome.",
+   "evidence": "docs/MODELING.md (stored tier measurement: tier change r = 0.158 with the previous result, -0.007 with the current one)",
+   "guard": "test/test_review_guards.py::test_the_pre_match_tier_assumption_is_recorded_with_its_measurement",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": false,
+   "uncovered": "The evidence is a one-off query on development data (2026-12-17), run by hand. No test or audit check runs it again as the data grow, and no fixture can test it. The guard only keeps the measurement in the doc next to the claim."
+  },
+  {
+   "id": "P7",
+   "what": "Known skew: the v1 tier, account_level and party features differ between training rows (the target row's tier, party ids) and live (last-seen tier, party None).",
+   "evidence": "test/test_candidate_features.py::LIVE_SKEW_V1",
+   "guard": "test/test_candidate_features.py::test_the_live_roster_shape_gives_the_same_candidate_values",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": false,
+   "uncovered": "The skew is listed, not removed. The guard checks that only the listed v1 columns differ on the live shape. It does not check the size of the skew or its effect on predictions. Several listed columns, d_n_parties among them, cannot differ in the fixture."
+  },
+  {
+   "id": "P8a",
+   "what": "A test that could not fail: the rank-trajectory test changed rows the feature never reads.",
+   "evidence": "test/test_candidate_features.py; valwr/features/candidates.py (rank_peak_gap)",
+   "guard": "test/test_candidate_features.py::test_rank_trajectory_ignores_the_stored_tier_of_the_target_and_later",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "rank reads the target row's own tier (valwr/features/candidates.py): guard went red [1 failed in 0.87s]"
+  },
+  {
+   "id": "P8b",
+   "what": "A test that could not fail: the fixture had a single history depth, so 37 of 52 candidate columns were zero.",
+   "evidence": "test/test_candidate_features.py::DEPTH",
+   "guard": "test/test_candidate_features.py::test_the_fixture_spans_every_depth_bin",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "fixture shrunk back to one history depth (test/test_candidate_features.py): guard went red [1 failed in 0.83s]"
+  },
+  {
+   "id": "P8c",
+   "what": "Candidate columns that were always zero passed: nothing required every candidate column to be computed and non-zero.",
+   "evidence": "valwr/features/candidates.py::DEPTH_BINS",
+   "guard": "test/test_candidate_features.py::test_every_candidate_column_is_computed_and_non_zero",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "21+ histories binned as 11-20; the 21p columns never filled (valwr/features/candidates.py): guard went red [1 failed in 0.87s]"
+  },
+  {
+   "id": "IG1a",
+   "what": "A keyed leak, a lookup of the result by match_id or (match_id, round_no), passed every gate rule. Re-runs now disguise the match ids.",
+   "evidence": "valwr/inmatch/gate.py::_Disguise.frame",
+   "guard": "test/test_inmatch_gate.py::test_e1_a_round_model_with_a_keyed_lookup_of_the_round_winner_fails",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "match ids no longer disguised in re-runs (valwr/inmatch/gate.py): guard went red [1 failed in 51.06s]"
+  },
+  {
+   "id": "IG1b",
+   "what": "An undeclared calibrator fitted on validation passed. The gate now refits the model and requires it to reproduce the prediction file.",
+   "evidence": "valwr/inmatch/gate.py::_refit",
+   "guard": "test/test_inmatch_gate.py::test_an_undeclared_calibrator_fitted_on_validation_fails_the_refit",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "refit no longer required to reproduce the file (valwr/inmatch/gate.py): guard went red [1 failed in 22.28s]"
+  },
+  {
+   "id": "IG1c",
+   "what": "An undeclared per-match prior (a side table keyed by match_id) passed the opening check.",
+   "evidence": "valwr/inmatch/gate.py::judge (opening block)",
+   "guard": "test/test_inmatch_gate.py::test_an_undeclared_prior_keyed_by_match_id_fails_and_says_so",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "opening keyed by match id no longer reported (valwr/inmatch/gate.py): guard went red [1 failed in 21.91s]"
+  },
+  {
+   "id": "IG2a",
+   "what": "Gate runs were not ledgered when the process died (os._exit): the started line was not written before the candidate ran.",
+   "evidence": "valwr/inmatch/gate.py::start_run",
+   "guard": "test/test_review_guards.py::test_a_started_line_is_written_first_and_an_unfinished_run_counts",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "os._exit itself is covered by test/test_inmatch_gate.py::test_a_run_killed_outright_leaves_a_started_line_that_counts_as_a_fail, which needs a git checkout and so cannot be mutation-checked in tools/mutate_ledger.py's copy. This guard checks the started line and the unfinished-run count.",
+   "mutation": "started line no longer written ahead (valwr/inmatch/gate.py): guard went red [1 failed in 1.71s]"
+  },
+  {
+   "id": "IG2b",
+   "what": "Library calls to judge and load_development on real data ran without a ledger line.",
+   "evidence": "valwr/inmatch/gate.py::judge (_check_access)",
+   "guard": "test/test_inmatch_gate.py::test_development_data_cannot_be_loaded_or_judged_without_a_ledger_line",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "A DevData built by hand from split.load can still be judged without a ledger line.",
+   "mutation": "judge no longer needs a run token (valwr/inmatch/gate.py): guard went red [1 failed in 20.21s]"
+  },
+  {
+   "id": "IG3",
+   "what": "A candidate file could patch the gate in its own process.",
+   "evidence": "valwr/inmatch/gate.py::load_candidate; docs/INMATCH.md (threat model)",
+   "guard": "test/test_inmatch_gate.py::test_candidate_files_and_artifacts_must_live_in_sanctioned_places",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "Known limit, by the threat model (accident and carelessness, not an adversary). Candidate code runs in the gate's process and can monkeypatch the gate, the ledger writer or the data in memory. Nothing sandboxes it. Only changes on disk show, through gate_sha256 and cli_sha256 in the started line. The guard covers only where candidate files may live.",
+   "mutation": "candidate files accepted from anywhere (valwr/inmatch/gate.py): guard went red [1 failed in 13.68s]"
+  },
+  {
+   "id": "IG4",
+   "what": "The shuffled-label rule judged a pair mean, which had no power against feature leaks. Its redesign, judging each draw, was then withdrawn: rule 5 is now reported only (INFO). No label shuffle can take outcomes out of in-match inputs, and the rule failed honest designs (second gate review, finding 9). Leaks are left to rule 3.",
+   "evidence": "valwr/inmatch/gate.py::SHUFFLE_PAIRS (Rule 5 comment)",
+   "guard": "test/test_inmatch_gate.py::test_rule_5_is_reported_only_and_never_fails_a_learner_that_reads_training_outcomes",
+   "status": "retracted-claim",
+   "enforcement": "pytest",
+   "mutation_verified": false,
+   "mutation": "superseded: the per-draw mutation went red against 768d991 (test_e3_a_learner_using_the_labels_only_for_a_sign_fails_the_shuffled_check); that test and rule are gone"
+  },
+  {
+   "id": "IG5",
+   "what": "The round-bucket floor at -1 SE wrongly failed honest models 16-29% of the time. It is now -2 SE.",
+   "evidence": "valwr/inmatch/gate.py::BUCKET_SE_FLOOR",
+   "guard": "test/test_review_guards.py::test_the_round_bucket_floor_is_two_standard_errors",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "bucket floor back at -1 SE (valwr/inmatch/gate.py): guard went red [1 failed in 3.34s]"
+  },
+  {
+   "id": "IG6",
+   "what": "The opening check was vacuous on real data, where each group held one match. It now re-runs with disguised ids.",
+   "evidence": "valwr/inmatch/gate.py::judge (opening re-run)",
+   "guard": "test/test_inmatch_gate.py::test_a_round_model_whose_opening_is_keyed_by_match_id_fails_the_opening_check",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "The synthetic fixture is the opposite of real data: round-0 states vary only by map, about 800 validation matches per group. No test runs the opening check where every match has a unique round-0 state.",
+   "mutation": "opening re-run undisguised, blind to keying (valwr/inmatch/gate.py): guard went red [1 failed in 50.04s]"
+  },
+  {
+   "id": "IG7a",
+   "what": "The gate trusted a candidate's self-declared training ids. The refit now trains on exactly the declared ids and must reproduce the file.",
+   "evidence": "valwr/inmatch/gate.py::_learning (mids)",
+   "guard": "test/test_inmatch_gate.py::test_declared_training_ids_that_are_not_what_the_model_saw_fail_the_refit",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "refit trains on the gate's train set, not the declared ids (valwr/inmatch/gate.py): guard went red [1 failed in 21.02s]"
+  },
+  {
+   "id": "IG7b",
+   "what": "Declared training ids at or after train_end were judged by the candidate's word, not the gate's own index.",
+   "evidence": "valwr/inmatch/gate.py::_learning (late ids)",
+   "guard": "test/test_inmatch_gate.py::test_training_rows_must_all_precede_train_end",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "late training ids no longer checked against the gate's index (valwr/inmatch/gate.py): guard went red [1 failed in 21.32s]"
+  },
+  {
+   "id": "IG7c",
+   "what": "A prior's self-declared fitted_through was trusted.",
+   "evidence": "valwr/inmatch/gate.py (prior check)",
+   "guard": "test/test_inmatch_gate.py::test_a_prior_fitted_in_sample_fails",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "fitted_through is still declared. The gate checks it against each match's start but cannot verify that the table was fitted on earlier data only.",
+   "mutation": "prior fitted_through no longer compared with match start (valwr/inmatch/gate.py): guard went red [1 failed in 21.51s]"
+  },
+  {
+   "id": "IG8",
+   "what": "np.isin on object arrays (a pairwise loop) made the real-data prepare step take 7,600 s. This was a performance failure.",
+   "evidence": "valwr/inmatch/gate.py::_isin",
+   "guard": "test/test_review_guards.py::test_the_prepare_step_never_uses_np_isin_on_object_arrays",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "membership via np.isin on object arrays again (valwr/inmatch/gate.py): guard went red [1 failed in 2.52s]"
+  },
+  {
+   "id": "IG9a",
+   "what": "A test that did not test what its name says: a candidate identical to the baseline could fail or pass on rounding noise.",
+   "evidence": "valwr/inmatch/gate.py::NUMERIC_NOISE",
+   "guard": "test/test_inmatch_gate.py::test_a_candidate_identical_to_the_baseline_fails_for_want_of_gain",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "Which tests the review named is not recorded. IG9a-c are inferred from preconditions and docstrings. The mutation goes red only if the ~1e-16 noise does not average to exactly zero.",
+   "mutation": "rounding noise counted as gain (valwr/inmatch/gate.py): guard went red [1 failed in 20.84s]"
+  },
+  {
+   "id": "IG9b",
+   "what": "A test that did not test what its name says: an opening that reads the calendar was told to declare an id prior.",
+   "evidence": "valwr/inmatch/gate.py::judge (opening attribution)",
+   "guard": "test/test_inmatch_gate.py::test_an_opening_that_reads_the_calendar_is_told_so_not_told_to_declare_an_id_prior",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "Attribution to the review is inferred, not recorded (see IG9a).",
+   "mutation": "opening blames the id whenever anything moved (valwr/inmatch/gate.py): guard went red [1 failed in 22.08s]"
+  },
+  {
+   "id": "IG9c",
+   "what": "A test that did not test what its name says: in-round truncation kept later events in the same round.",
+   "evidence": "valwr/inmatch/gate.py (event truncation)",
+   "guard": "test/test_inmatch_gate.py::test_a_round_candidate_that_peeks_at_later_events_fails",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "Attribution to the review is inferred, not recorded (see IG9a).",
+   "mutation": "in-round truncation keeps later events (valwr/inmatch/gate.py): guard went red [1 failed in 14.18s]"
+  },
+  {
+   "id": "S5",
+   "what": "The holdout look lock treated Windows' PermissionError, raised while another writer's lock file is being deleted, as an error. It crashed one writer in a 16-thread race, found by the full suite.",
+   "evidence": "valwr/model/holdout.py::_LedgerLock",
+   "guard": "test/test_holdout.py::test_a_lock_file_being_deleted_is_waited_for_not_an_error",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "PermissionError on a lock being deleted is an error again (valwr/model/holdout.py): guard went red [1 failed in 0.54s]"
+  },
+  {
+   "id": "IG10",
+   "what": "Surrender phantom-round leak: a match model read the all-zero economy of a surrendered match's unplayed round as a 'match over' flag. It gave the winner 0.974 at surrender states against 0.891 honest, log loss 0.058 against 0.136. The gate now removes every unplayed round from candidate inputs and judged states, and counts what it removed. Lesson: the first guard, which overwrote phantom rows, wrongly failed an honest economy-reading model in about 58% of runs and was rejected for removal.",
+   "evidence": "valwr/inmatch/gate.py::_drop_phantoms; also test_the_surrender_leak_finds_nothing_to_read",
+   "guard": "test/test_inmatch_gate.py::test_phantom_rounds_are_removed_from_the_gate_tables_and_counted",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "unplayed (phantom) rounds no longer removed (valwr/inmatch/gate.py): guard went red [1 failed in 4.45s]"
+  },
+  {
+   "id": "IG11",
+   "what": "gate.disguise raised KeyError on a categorical match_id with unused categories, the shape training_inputs gives on split.load data.",
+   "evidence": "valwr/inmatch/gate.py::disguise",
+   "guard": "test/test_inmatch_gate.py::test_disguise_renames_unused_categories",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "disguise ignores a categorical's unused categories (valwr/inmatch/gate.py): guard went red [1 failed in 13.36s]"
+  },
+  {
+   "id": "IG12",
+   "what": "training_inputs raised on a subset of the training matches: score states need every frame match's winner, so the states are built from every eligible match and only then cut to the declared ids.",
+   "evidence": "valwr/inmatch/gate.py::training_inputs",
+   "guard": "test/test_inmatch_gate.py::test_disguise_renames_unused_categories",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "states built from the declared subset only (valwr/inmatch/gate.py): guard went red [1 failed in 13.60s]"
+  },
+  {
+   "id": "IG13",
+   "what": "A guard test passed for the wrong reason: the gate catches exceptions a candidate's fit raises, so asserts inside fit never failed the test. It now records inside fit and asserts at the end.",
+   "evidence": "test/test_inmatch_gate.py (bad = [] ... assert not bad)",
+   "guard": "test/test_inmatch_gate.py::test_no_phantom_row_reaches_a_candidate_in_fit_predict_cuts_or_refit",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "phantom rows reach fit again; red only because the test records, then asserts (valwr/inmatch/gate.py): guard went red [1 failed in 8.25s]"
+  },
+  {
+   "id": "IM1",
+   "what": "The prior-leak test was too weak: it flipped outcomes from the fold start lo, so a prior fitted on matches inside the gap before lo passed. It now flips from lo - gap.",
+   "evidence": "valwr/inmatch/prior.py::prior_table; test/test_inmatch_models.py",
+   "guard": "test/test_inmatch_models.py::test_every_prior_is_fitted_only_on_earlier_matches",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "a fold's prior fitted on matches inside the gap before its cutoff (valwr/inmatch/prior.py): guard went red [1 failed in 2.44s]"
+  },
+  {
+   "id": "X1",
+   "what": "The extra-data fetcher ran 38.7 requests/min against a configured 30 for about 4 minutes on first launch: the token bucket spends the server's whole window. The fetcher now spaces request starts at the limiter's effective_per_minute (27/min for 30, held below 30 by test/test_collect.py).",
+   "evidence": "valwr/extra/fetch.py (min_interval); valwr/collect/limiter.py::TokenBucket",
+   "guard": "test/test_extra_fetch.py::test_requests_never_start_faster_than_the_configured_rate",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "fetcher's own request-rate ceiling removed (valwr/extra/fetch.py): guard went red [1 failed in 1.77s]"
+  },
+  {
+   "id": "IG8b",
+   "what": "The first real-data gate run hung 80+ minutes on np.isin over object arrays, past the prepare step. It was replaced by a hash lookup (_isin).",
+   "evidence": "valwr/inmatch/gate.py::_isin",
+   "guard": "test/test_review_guards.py::test_a_whole_judgement_never_uses_np_isin_on_object_arrays",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "membership via np.isin on object arrays again (valwr/inmatch/gate.py): guard went red [1 failed in 3.53s]"
+  },
+  {
+   "id": "IG14",
+   "what": "Unplayed rounds reached round candidates: 540 rows in fit and 964 in predict on a synthetic judgement. The gate's prepare step now removes them for both kinds, and training_inputs does too.",
+   "evidence": "valwr/inmatch/gate.py::prepare (_drop_phantoms); training_inputs",
+   "guard": "test/test_inmatch_gate.py::test_no_phantom_row_or_event_reaches_a_round_candidate",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "unplayed rounds no longer removed (prepare: both kinds' judged inputs) (valwr/inmatch/gate.py): guard went red [1 failed in 4.82s]"
+  },
+  {
+   "id": "IG15",
+   "what": "Phantom events were untested: the events of unplayed rounds had no test showing they leave with their rounds.",
+   "evidence": "valwr/inmatch/gate.py::_drop_phantoms (events)",
+   "guard": "test/test_inmatch_gate.py::test_phantom_events_are_removed_with_their_rounds",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "events of unplayed rounds kept (valwr/inmatch/gate.py): guard went red [1 failed in 4.43s]"
+  },
+  {
+   "id": "IG16a",
+   "what": "Frozen fit: a fit that ignores its inputs and returns a model fitted on validation passed every deciding rule at 3.9 SE, because the refit proved only determinism. The half_refit rule now requires predictions to move when the model is fitted on half the training matches.",
+   "evidence": "valwr/inmatch/gate.py (half_refit, HALF_MIN_MOVED)",
+   "guard": "test/test_inmatch_gate.py::test_a_fit_that_ignores_its_inputs_fails_the_half_refit",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "half refit no longer required to move the predictions (valwr/inmatch/gate.py): guard went red [1 failed in 10.23s]"
+  },
+  {
+   "id": "IG16b",
+   "what": "Frozen fit, the known-answer case: a model fitted on validation and frozen inside fit must fail.",
+   "evidence": "valwr/inmatch/gate.py (half_refit); valwr/inmatch/candidates/known_answer_frozen_fit_match.py",
+   "guard": "test/test_inmatch_gate.py::test_a_model_fitted_on_validation_and_frozen_in_fit_fails",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "half refit no longer required to move the predictions (valwr/inmatch/gate.py): guard went red [1 failed in 26.74s]"
+  },
+  {
+   "id": "IG17",
+   "what": "Prior under-weighting: the baseline learned the prior's weight on over-confident train-era priors, so a no-skill 'B1 + prior at weight 1' candidate was credited about 37% of the prior's own gain. A second baseline at weight 1 now decides as well.",
+   "evidence": "valwr/inmatch/gate.py::judge (ok_one)",
+   "guard": "test/test_inmatch_gate.py::test_the_prior_at_weight_one_is_a_baseline_too",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "the prior-at-weight-1 baseline no longer decides (valwr/inmatch/gate.py): guard went red [1 failed in 20.92s]"
+  },
+  {
+   "id": "IM3",
+   "what": "The final prior's fit on validation and dev-test outcomes was unguarded: putting validation outcomes into the fit left the test green.",
+   "evidence": "valwr/inmatch/prior.py::prior_table (final fit)",
+   "guard": "test/test_inmatch_models.py::test_every_prior_is_fitted_only_on_earlier_matches",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "the final prior fitted on validation and dev-test outcomes too (valwr/inmatch/prior.py): guard went red [1 failed in 2.49s]"
+  },
+  {
+   "id": "IG18",
+   "what": "With a declared prior, the calibration rule and the rule-8 per-state tables compared the candidate with plain B1, not B1 + the prior.",
+   "evidence": "valwr/inmatch/gate.py::judge (calibration(..., b_prim, ...); _report(base=prior_base))",
+   "guard": "test/test_inmatch_gate.py::test_the_prior_at_weight_one_is_a_baseline_too",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": false,
+   "uncovered": "The guard asserts only that the calibration detail names the prior baseline. That label comes from prior_base, not from the array passed in, so handing calibration or _report plain B1 again would stay green. Nothing checks the rule-8 tables' baseline. No mutation."
+  },
+  {
+   "id": "IG19",
+   "what": "The round kind's opening ceiling applied a pre-match rationale to the pistol round's winner. Rule 7 is now reported only (INFO) for round models.",
+   "evidence": "valwr/inmatch/gate.py::judge (rule 7)",
+   "guard": "test/test_review_guards.py::test_a_round_models_opening_auc_is_reported_not_judged",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "pre-match opening ceiling applied to round models again (valwr/inmatch/gate.py): guard went red [1 failed in 3.86s]"
+  },
+  {
+   "id": "IM2a",
+   "what": "A candidate's fit could read from disk, for example return the pickled final model, instead of learning from its inputs. The tests block open, pickle.load and read_parquet during fit for both candidates (match MA-2).",
+   "evidence": "valwr/inmatch/candidates/match_ma2.py::_fit",
+   "guard": "test/test_inmatch_models.py::test_candidate_fit_reads_nothing_from_disk_and_follows_its_inputs",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "match candidate's fit returns the pickled model from disk (valwr/inmatch/candidates/match_ma2.py): guard went red [1 failed in 2.92s]"
+  },
+  {
+   "id": "IM2b",
+   "what": "The same for the round candidate (MB-2): fit must not read from disk.",
+   "evidence": "valwr/inmatch/candidates/round_mb2.py::_fit",
+   "guard": "test/test_inmatch_models.py::test_candidate_fit_reads_nothing_from_disk_and_follows_its_inputs",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "round candidate's fit returns the pickled model from disk (valwr/inmatch/candidates/round_mb2.py): guard went red [1 failed, 1 passed in 3.67s]"
+  },
+  {
+   "id": "L4",
+   "what": "Mutation anchors went stale silently: IG10 and IG13 named an 8-space line that the gate no longer had, which showed only when the tool was next run. Every registered anchor must now occur exactly once in its file and name a ledger entry. The same check found F44's anchor at two sites.",
+   "evidence": "tools/mutate_ledger.py::MUTATIONS",
+   "guard": "test/test_review_guards.py::test_every_registered_mutation_anchor_occurs_exactly_once",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "a registered anchor that no longer matches its file (tools/mutate_ledger.py): guard went red [1 failed in 2.03s]"
   }
  ]
 }

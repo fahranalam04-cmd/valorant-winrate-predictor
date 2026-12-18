@@ -890,15 +890,49 @@ def test_nothing_before_the_look_line_reads_a_winner(populated, tmp_path, monkey
     assert not state["looked"] and not ledger.exists()
 
 
+def test_a_lock_file_being_deleted_is_waited_for_not_an_error(tmp_path, monkeypatch):
+    """On Windows, creating a file another writer is deleting raises
+    PermissionError, not FileExistsError. The look lock must wait it out:
+    it crashed one writer in 16 concurrent looks before this was handled."""
+    import os
+    real, calls = os.open, []
+
+    def flaky(path, flags, *a):
+        if str(path).endswith(".lock") and len(calls) < 2:
+            calls.append(path)
+            raise PermissionError(13, "Permission denied")
+        return real(path, flags, *a)
+
+    monkeypatch.setattr(os, "open", flaky)
+    look = holdout.append_look({"set": "x"}, tmp_path / "ledger.jsonl")
+    assert look["look"] == 0 and len(calls) == 2
+
+
 def test_concurrent_looks_get_distinct_consecutive_numbers(tmp_path):
     import threading
     ledger = tmp_path / "ledger.jsonl"
-    threads = [threading.Thread(target=holdout.append_look, args=({"set": "x"}, ledger))
-               for _ in range(16)]
+    errors = []
+
+    def look():
+        try:
+            holdout.append_look({"set": "x"}, ledger)
+        except Exception as e:            # surfaced below, not lost in the thread
+            errors.append(repr(e))
+
+    for _ in range(3):                    # a race that shows only sometimes
+        threads = [threading.Thread(target=look) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+        ledger.unlink()
+    threads = [threading.Thread(target=look) for _ in range(16)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    assert not errors, errors
     looks = [e["look"] for e in holdout.read_ledger(ledger)]
     assert sorted(looks) == list(range(16))
     assert not (tmp_path / "ledger.jsonl.lock").exists()

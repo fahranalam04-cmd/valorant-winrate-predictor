@@ -8,8 +8,8 @@ a model are not the people who judge it:
 * it loads its own labels from the development extraction;
 * it recomputes every metric from the candidate's predictions;
 * it re-runs the candidate's own code, and refits its learner, on inputs it
-  has cut and disguised itself: truncated, team-swapped, with labels shuffled,
-  and always with fresh match ids and shifted start times.
+  has cut and disguised itself: truncated, team-swapped, and always with
+  fresh match ids and shifted start times.
 
 No metric, label or feature column the candidate supplies is read. What its
 declarations are used for, and how each is checked, is listed in
@@ -38,7 +38,9 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
+import time
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -107,42 +109,73 @@ TOLERANCE = 1e-9
 NUMERIC_NOISE = 1e-12          # per-row log-loss differences below this are zero
 # Consistency and the refit are checked on EVERY validation match, in calls of
 # CHUNK_MATCHES matches. Truncation and team swaps are costlier (one call per
-# cut), so they use a random sample of validation matches.
+# cut), so they use a random sample of validation matches: a match model is
+# cut at the start of every round, a round model after every state of every
+# round, of each sampled match.
 CHUNK_MATCHES = 4000
-CHECK_MATCHES = {"match": 12, "round": 8}   # matches cut at every round / swapped
-CHECK_ROUNDS_B = 3             # B: rounds per sampled match cut at every state
+CHUNK_ROUNDS = 50_000          # rounds per slice when the gate builds a state grid
+CHUNK_ROWS = 1_000_000         # states per slice when a SituationTable fits or predicts
+CHECK_MATCHES = {"match": 12, "round": 8}   # matches cut / swapped
+# Phantom rounds. A surrendered match is padded with rounds that were never
+# played (post_played False); the first is still a valid score state, the
+# moment of surrender. They are not prediction points: the gate removes every
+# unplayed round (and its events) from everything a candidate of either kind
+# gets, and, for match models, the moments of surrender from every state it
+# judges (see _drop_phantoms; round states are played rounds only). This one
+# line on the rounds reproduces the gate's training rows:
+PHANTOM_FILTER = 'rounds = rounds[rounds["post_played"].astype(bool)]'
 # Every re-run and refit hands the candidate DISGUISED inputs: each match gets
 # a fresh random id, and every start time moves earlier by the same whole
 # number of weeks (1 to DISGUISE_MAX_WEEKS, drawn per check). Order, gaps, day
-# of week and time of day are kept. A model that looks anything up by match id
-# or by calendar time gives different predictions, and fails.
+# of week and time of day are kept, and so is the sort order of match ids
+# (sorted fresh ids are assigned to the sorted old ones), so a learner that
+# sorts by match id sees its rows in the same order. A model that looks
+# anything up by match id or by calendar time gives different predictions,
+# and fails. Truncated and team-swapped calls get fresh ids on every call.
 DISGUISE_MAX_WEEKS = 52
+# A refit that misses the file by no more than this is reported as a
+# determinism problem (row order, threads, unseeded draws), not as a lookup.
+REFIT_SMALL_ERROR = 1e-3
+# --- Rule 3, half_refit: the learner must learn from what it is handed -------
+# The refit proves only that fit is deterministic: a fit that ignores its
+# inputs and returns a frozen model (fitted on validation, say) reproduces
+# the file too (review, E1: PASS at 3.9 SE). So the gate also fits on a
+# seeded random half of the declared training matches (disguised) and
+# predicts HALF_CHECK_MATCHES sampled validation matches. A learner that
+# learns from its inputs moves: the baseline table, the smallest learner the
+# gate knows, re-estimates every cell from the half and moves essentially
+# every state. FAIL when fewer than HALF_MIN_MOVED of the checked states move
+# by more than max(TOLERANCE, 2 x the refit's own error). The share leaves
+# room for states a model pins on purpose (a declared prior's 0-0 is about 5%
+# of match states and must not move) while a frozen model moves none.
+HALF_CHECK_MATCHES = 2_000
+HALF_MIN_MOVED = 0.01
+# predictions = GATE_REFIT: the prediction file is the gate's own fit of the
+# learner. Allowed only in known-answer smoke runs and on synthetic data.
+GATE_REFIT = "gate-refit"
+# train_match_ids = ALL_TRAIN: every eligible training-slice match. Same limits.
+ALL_TRAIN = "all-eligible-train"
+# The only candidates --known-answer judges: the gate's own, beside this file.
+KNOWN_ANSWERS = tuple(f"known_answer_{w}_{k}.py" for w in ("baseline", "keyed_leak")
+                      for k in ("match", "round")) + ("known_answer_surrender_leak_match.py",
+                                                      "known_answer_frozen_fit_match.py")
 
-# --- Rule 5: shuffled labels -----------------------------------------------
-# The learner is refitted on train with outcomes permuted within day, and
-# again on the complement of each permutation (1 - label). Each refit is
-# scored on TRUE validation outcomes by its log-loss gain over a constant (its
-# own training base rate). The gate also refits on the true labels (rule 3's
-# refit). Every shuffled refit's gain must be at most SHUFFLE_GAIN_SHARE of
-# the true refit's gain, plus SHUFFLE_GAIN_FLOOR.
-# * An honest learner fitted to shuffled outcomes fits noise: its gain on the
-#   true outcomes is small, of either sign, and shrinks as training grows.
-#   Measured on the synthetic test data with only 360 training matches, the
-#   largest share over 12 refits of each of six honest learners was 0.33;
-#   on real data see docs/INMATCH.md (--baseline-only --null-study).
-# * A learner that takes outcomes from anywhere but the labels it is handed
-#   keeps its full gain: share 1.00 in both halves if it ignores the labels,
-#   and 1.00 in one half of every pair if it uses them only for a sign.
-# The written rule, "validation AUC 0.5 +/- 0.02", is not used to decide: an
-# honest refit's AUC sits anywhere between the best honest feature's AUC and
-# 1 minus it (0.23 to 0.77 measured on the synthetic data, up to 0.644 for R1
-# on real data), and a pair-mean version is exactly 0.5 for every
-# label-symmetric learner, leak or not. AUCs are reported. Rule 5 does NOT
-# catch a leaked feature under a label-symmetric learner; rules 3 (no-future,
-# consistency, refit) do.
-SHUFFLE_PAIRS = 2
-SHUFFLE_GAIN_SHARE = 0.5
-SHUFFLE_GAIN_FLOOR = 0.002
+# --- Rule 5: shuffled labels, REPORTED ONLY ---------------------------------
+# The learner is refitted on training outcomes permuted within day, and on
+# their complement, and its gain on the true validation outcomes is reported
+# (status INFO). It decides nothing, because no shuffle of the labels handed
+# to fit can take the outcomes out of in-match training inputs: the score
+# before every round is the running count of round winners, the final score
+# names the match winner, and the training rounds carry post_winner, which an
+# honest match model may use to train a round sub-model. A rule that failed a
+# learner for recovering outcomes from its inputs failed such honest designs
+# (review, finding 9), and a shuffle of the inputs too would leave nothing true
+# to learn. Leaks are caught by rule 3: the disguised refit, consistency and
+# the no-future cuts.
+SHUFFLE_PAIRS = 1
+# The diagnostic refits on at most this many training matches (drawn from the
+# check seed), true labels and shuffled alike, so it costs a bounded amount.
+SHUFFLE_MAX_TRAIN = 20_000
 NULL_STUDY_PAIRS = 5           # pairs per reference learner in --null-study
 # The null study trains on a random subset of this many training matches: a
 # smaller training set fits noise harder, so the shares it measures are, if
@@ -151,10 +184,18 @@ NULL_STUDY_MAX_TRAIN = 20_000
 
 # --- Rule 7: sanity ----------------------------------------------------------
 FLAG_AUC = {"match": 0.90, "round": 0.88}   # flagged, not failed
-OPENING_AUC_MAX = 0.60         # AUC at 0-0 above this fails (pre-match ceiling)
+# AUC at 0-0 above this fails, for match models (the label there is the match
+# winner, so skill at 0-0 is pre-match skill). For round models it is
+# reported only (INFO): their 0-0 label is the pistol round's winner. The
+# pre-match model's own validation AUC was
+# measured at 0.547-0.553, so an honest pre-match prior sits near 0.56 at
+# most; 0.58 leaves room for noise and none for a leak the size the review
+# planted (0.59 passed the old ceiling of 0.60).
+OPENING_AUC_MAX = 0.58
 
-# --- Rule 6: what may be fitted on validation ---------------------------------
-OOF_SCHEMES = ("time-forward", "grouped-k-fold")
+# --- Rule 6: what may be fitted outside the training slice ----------------------
+# Nothing, in this epoch: a candidate declaring validation_fitted components
+# is refused outright. A prior must be time-forward, with a manifest.
 PRIOR_SCHEME = "time-forward"
 
 # --- Round states (kind B) ---------------------------------------------------
@@ -254,24 +295,34 @@ class Candidate:
     predict(inputs)    a DataFrame with the state keys and p. Must be the
                        trained model that wrote `predictions`.
     fit(inputs, labels)  returns a new predict-like callable trained on
-                       `inputs` with targets taken ONLY from `labels`. The gate
-                       calls it on the declared training matches and requires
-                       the result to reproduce `predictions`. With components
-                       declared in `validation_fitted` it is called as
-                       fit(inputs, labels, val_inputs, val_labels).
-    stochastic, seed   a learner that draws random numbers must say so and
-                       fix its seed: its refit must still reproduce the file.
+                       `inputs` with targets taken from `labels` (and, if it
+                       likes, the training rounds' own outcome columns). The
+                       gate calls it on the declared training matches,
+                       disguised, and requires the result to reproduce
+                       `predictions`: it must be deterministic and independent
+                       of match-id values and row order (training_inputs and
+                       disguise let a builder check this beforehand).
     train_match_ids    every match id the model was trained on: a list, or a
-                       text file with one id per line.
+                       text file with one id per line. All must be eligible
+                       development matches before TRAIN_END.
     train_end          the training cutoff the builder used (Unix seconds).
-    validation_fitted  [{"name": ..., "scheme": one of OOF_SCHEMES}] for every
-                       component fitted on validation data.
-    prior              match models only: {"table": path or DataFrame with
-                       match_id, p (P(Blue wins)), fitted_through,
-                       "scheme": "time-forward"}.
+    validation_fitted  must be empty: components fitted on validation are
+                       refused in this epoch.
+    prior              match models only: {"table": path (.csv or .parquet)
+                       with match_id, p (P(Blue wins)), fitted_through;
+                       "scheme": "time-forward"}, with the manifest
+                       <table stem>.manifest.json beside the table.
+    artifacts          paths of any other files the model reads (weights,
+                       tables); hashed into the ledger.
     columns            {"rounds": [...], "events": [...]}: columns the code
                        needs, so the command line can load less.
     notes              free-form. Never read by the gate.
+    stochastic         informational only; the refit must reproduce the file
+                       either way, so a learner that draws random numbers
+                       fixes its seed inside fit.
+    modules            set by load_candidate: sha256 of every module under
+                       this package and the candidate folders that was
+                       loaded with the candidate. Not for the builder.
     """
     kind: str
     name: str
@@ -284,8 +335,11 @@ class Candidate:
     prior: dict | None = None
     columns: dict | None = None
     notes: dict = field(default_factory=dict)
+    artifacts: list = field(default_factory=list)
+    modules: dict = field(default_factory=dict)
+    # Accepted for older candidate files and recorded, never acted on: the
+    # refit must reproduce the file whatever it says (fix any seed inside fit).
     stochastic: bool = False
-    seed: int | None = None
 
 
 @dataclass
@@ -311,19 +365,23 @@ class DevData:
     # token from start_run (a ledger line). Anything else is synthetic.
     origin: str = "synthetic"
     token: Any = None
+    # Set by load_development, which stores rounds and events compactly:
+    # {"rounds": {column: dtype}, "events": {...}}, the dtypes split.load
+    # gave them. Candidates are always handed these (see _edge).
+    dtypes: dict | None = None
 
 
 @dataclass
 class Requirement:
     name: str
     rule: str
-    status: str                # PASS, FAIL, FLAG (reported, passes), NOT RUN
+    status: str                # PASS, FAIL, FLAG / INFO (reported, pass), NOT RUN
     detail: str
     numbers: dict = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
-        return self.status in ("PASS", "FLAG")
+        return self.status in ("PASS", "FLAG", "INFO")
 
 
 @dataclass
@@ -335,6 +393,7 @@ class Result:
     report: list
     check_seed: int
     ignored: list = field(default_factory=list)
+    ledger: dict | None = None        # attempt info, when judge wrote the verdict
 
     @property
     def verdict(self) -> str:
@@ -471,7 +530,9 @@ class _Clock:
             return cls(keys, empty, empty, plant, defuse)
         kind = bl._obj(events["kind"])
         sel = _isin(kind, ["kill", "plant", "defuse"])
-        ev = events.loc[sel]
+        cols = [c for c in ("match_id", "round_no", "t_ms", "victim_team", "victim_slot",
+                            "attacker") if c in events.columns]
+        ev = events[cols].loc[sel]
         kind = kind[sel]
         rid = keys.get_indexer(pd.MultiIndex.from_arrays(
             [bl._obj(ev["match_id"]), ev["round_no"].to_numpy(np.int64)]))
@@ -533,17 +594,99 @@ def state_situation(events: pd.DataFrame, states: pd.DataFrame) -> pd.DataFrame:
 
 
 def round_state_grid(rounds: pd.DataFrame, events: pd.DataFrame, *,
-                     chunk: int = 200_000) -> pd.DataFrame:
+                     chunk: int = 200_000, compact: bool = False) -> pd.DataFrame:
     """The states a round model is scored at, and what the gate knows there.
 
     Public so that builders produce their prediction file on exactly these
     keys: match_id, round_no, t_ms. The other columns are the gate's own
     situation features: alive_att, alive_def, planted, t_bucket, the label y
-    (attackers won the round), and the round-start score.
+    (attackers won the round), and the round-start score. compact=True
+    stores the same values in small dtypes (the gate's own tables), built
+    chunk by chunk so the whole grid is never held twice.
     """
     played = _played(rounds)
     clock = _Clock.build(played, events)
     times = np.arange(0, STATE_MAX_MS + 1, STATE_STEP_MS, dtype=np.int64)
+    if not compact:
+        return _grid_wide(played, clock, times, chunk)
+    p_mid = played["match_id"].to_numpy()
+    p_cols = {c: played[c].to_numpy() for c in ("round_no", "started_at", "y",
+                                                 "att_score", "def_score")}
+    parts = []
+    for lo in range(0, len(played), chunk):
+        rid = np.repeat(np.arange(lo, min(lo + chunk, len(played))), len(times))
+        t = np.tile(times, min(chunk, len(played) - lo))
+        s = clock.situation(rid, t)
+        keep = ~s["over"]
+        rid, t = rid[keep], t[keep]
+        part = pd.DataFrame({
+            "match_id": p_mid[rid],
+            "round_no": p_cols["round_no"][rid],
+            "t_ms": t,
+            "started_at": p_cols["started_at"][rid],
+            "alive_att": np.asarray(s["alive_att"][keep]).astype(np.int64),
+            "alive_def": np.asarray(s["alive_def"][keep]).astype(np.int64),
+            "planted": np.asarray(s["planted"][keep]).astype(bool),
+            "y": p_cols["y"][rid],
+            "att_score": p_cols["att_score"][rid],
+            "def_score": p_cols["def_score"][rid],
+        })
+        part["t_bucket"] = time_bucket(part["t_ms"])
+        parts.append(_compact(part))
+        del s, keep, rid, t
+    if parts:
+        return pd.concat(parts, ignore_index=True)
+    return _compact(_grid_wide(played, clock, times, chunk))
+
+
+def _gate_grid(rounds: pd.DataFrame, events: pd.DataFrame, ev_rows: "_ByMatch",
+               cats: pd.Index, chunk: int = CHUNK_ROUNDS) -> pd.DataFrame:
+    """round_state_grid(rounds, events, compact=True) for the gate's own
+    tables (match_id categorical over `cats`; ev_rows indexes `events` by
+    match): the same rows in the same order, built CHUNK_ROUNDS played
+    rounds at a time from those rounds' own events, so no split's whole
+    clock, and no copy of its events, is ever held. Each round's states
+    depend on that round's events alone."""
+    keep = (rounds["post_played"].astype(bool) & rounds["post_winner"].notna()).to_numpy(bool)
+    codes = rounds["match_id"].cat.codes.to_numpy()[keep]
+    played = _played(rounds)
+    times = np.arange(0, STATE_MAX_MS + 1, STATE_STEP_MS, dtype=np.int64)
+    ecols = [c for c in ("match_id", "round_no", "t_ms", "kind", "victim_team",
+                         "victim_slot", "attacker") if c in events.columns]
+    cols = ("round_no", "started_at", "y", "att_score", "def_score")
+    parts = []
+    for lo in range(0, len(played), chunk):
+        hi = min(lo + chunk, len(played))
+        pl = played.iloc[lo:hi]
+        pc = codes[lo:hi]
+        e = (events.iloc[ev_rows.rows(np.unique(pc))][ecols] if len(events)
+             else events)
+        clock = _Clock.build(pl, e)
+        rid = np.repeat(np.arange(hi - lo), len(times))
+        t = np.tile(times, hi - lo)
+        sit = clock.situation(rid, t)
+        k = ~sit["over"]
+        rid, t = rid[k], t[k]
+        part = pd.DataFrame({"match_id": pd.Categorical.from_codes(pc[rid], categories=cats),
+                             "t_ms": t})
+        for c in cols:
+            part[c] = pl[c].to_numpy()[rid]
+        part["alive_att"] = np.asarray(sit["alive_att"][k]).astype(np.int64)
+        part["alive_def"] = np.asarray(sit["alive_def"][k]).astype(np.int64)
+        part["planted"] = np.asarray(sit["planted"][k]).astype(bool)
+        part = part[["match_id", "round_no", "t_ms", "started_at", "alive_att", "alive_def",
+                     "planted", "y", "att_score", "def_score"]]
+        part["t_bucket"] = time_bucket(part["t_ms"])
+        parts.append(_compact(part))
+        del e, clock, sit, rid, t, k
+    if parts:
+        return pd.concat(parts, ignore_index=True)
+    g = _compact(_grid_wide(played, _Clock.build(played, events.iloc[:0]), times, chunk))
+    return g.assign(match_id=pd.Categorical([], categories=cats))
+
+
+def _grid_wide(played, clock, times, chunk) -> pd.DataFrame:
+    """round_state_grid's original layout (int64 columns), built as before."""
     parts = []
     for lo in range(0, len(played), chunk):
         rid = np.repeat(np.arange(lo, min(lo + chunk, len(played))), len(times))
@@ -595,16 +738,44 @@ class SituationTable:
                              "t_bucket": bl._obj(s["t_bucket"])})
 
     def fit(self, states: pd.DataFrame, y) -> "SituationTable":
-        f = self._frame(states)
-        f["y"] = np.asarray(y, np.float64)
-        self.global_rate = float(f["y"].mean()) if len(f) else 0.5
+        """Counts and sums of the 0/1 labels per cell, gathered CHUNK_ROWS
+        states at a time: exactly the table one pass would give."""
+        y = np.asarray(y, np.float64)
+        if not len(states):
+            f = self._frame(states)
+            f["y"] = y
+            self.global_rate = 0.5
+            self.levels = [(keys, f.groupby(list(keys))["y"].agg(["size", "sum"])
+                            .reset_index()) for keys in self.LEVEL_KEYS]
+            return self
+        return self.fit_parts((states.iloc[lo:lo + CHUNK_ROWS], y[lo:lo + CHUNK_ROWS])
+                              for lo in range(0, len(states), CHUNK_ROWS))
+
+    def fit_parts(self, parts) -> "SituationTable":
+        """fit, on (states, y) parts given one at a time: the same table
+        (cell counts and sums of 0/1 labels add exactly), without holding
+        every state at once."""
+        acc = {keys: [] for keys in self.LEVEL_KEYS}
+        n = tot = 0.0
+        for states, y in parts:
+            f = self._frame(states)
+            f["y"] = np.asarray(y, np.float64)
+            n, tot = n + len(f), tot + float(f["y"].sum())
+            for keys in self.LEVEL_KEYS:
+                acc[keys].append(f.groupby(list(keys))["y"].agg(["size", "sum"]))
+        self.global_rate = tot / n if n else 0.5
         self.levels = []
         for keys in self.LEVEL_KEYS:
-            g = f.groupby(list(keys))["y"].agg(["size", "sum"]).reset_index()
+            g = (pd.concat(acc[keys]).groupby(level=list(range(len(keys))))
+                 .sum().reset_index())
+            g["size"] = g["size"].astype(np.int64)
             self.levels.append((keys, g))
         return self
 
     def predict(self, states: pd.DataFrame) -> np.ndarray:
+        if len(states) > CHUNK_ROWS:          # row by row, so slices give the same p
+            return np.concatenate([self.predict(states.iloc[lo:lo + CHUNK_ROWS])
+                                   for lo in range(0, len(states), CHUNK_ROWS)])
         f = self._frame(states)
         p = np.full(len(f), self.global_rate)
         for keys, g in self.levels:
@@ -631,12 +802,354 @@ def _split_of(df: pd.DataFrame) -> np.ndarray:
     return dsplit.boundaries().slices(t) if len(t) else np.zeros(0, object)
 
 
-def _with_split(df: pd.DataFrame) -> pd.DataFrame:
+def _with_split(df: pd.DataFrame, compact: bool = False,
+                inplace: bool = False) -> pd.DataFrame:
     t = df["started_at"].to_numpy(np.int64)
     assert_development(t, "in-match gate row")
     if len(t) and int(t.max()) >= DEVELOPMENT_END:   # belt and braces
         raise ValueError("the in-match gate was handed a row at or after DEVELOPMENT_END")
-    return df.assign(split=dsplit.boundaries().slices(t))
+    if compact:
+        # boundaries().slices as codes: one byte a row, not a five-character
+        # string (half a GB for the events of a round judgement).
+        b = dsplit.boundaries()
+        code = (t >= b.train_end).astype(np.int8) + (t >= b.val_end).astype(np.int8)
+        val = pd.Categorical.from_codes(code, categories=["train", "val", "test"])
+    else:
+        val = dsplit.boundaries().slices(t)
+    if inplace:                       # the caller owns df: no copy
+        df["split"] = val
+        return df
+    return df.assign(split=val)
+
+
+def _by_split(df: pd.DataFrame) -> pd.DataFrame:
+    if not len(df) or "split" not in df:
+        return df
+    codes = df["split"].cat.codes.to_numpy() if isinstance(
+        df["split"].dtype, pd.CategoricalDtype) else pd.factorize(df["split"])[0]
+    if (np.diff(codes) >= 0).all():
+        return df
+    return df.take(np.argsort(codes, kind="stable")).reset_index(drop=True)
+
+
+# The gate's state tables, stored compactly (a round model's grid has tens of
+# millions of training states). Candidate code is handed int64 keys.
+_COMPACT = {"round_no": np.int16, "t_ms": np.int32, "alive_att": np.int8,
+            "alive_def": np.int8, "att_score": np.int16, "def_score": np.int16,
+            "y": np.int8}
+
+
+def _compact(df: pd.DataFrame) -> pd.DataFrame:
+    upd = {c: df[c].to_numpy().astype(t) for c, t in _COMPACT.items() if c in df}
+    if "started_at" in df and len(df):
+        t = df["started_at"].to_numpy()
+        if _small_int(int(t.min()), int(t.max())) is not None:
+            upd["started_at"] = t.astype(np.int32)
+    if "t_bucket" in df:
+        upd["t_bucket"] = pd.Categorical(bl._obj(df["t_bucket"]),
+                                         categories=bl.bucket_order(TIME_BUCKETS))
+    return df.assign(**upd)
+
+
+# The gate holds rounds and events compactly: match ids as one categorical
+# over every development match (four bytes a row, one code per match shared by
+# rounds, events and state tables) and numbers in the smallest dtype that holds
+# every value exactly. Candidate code never sees this: every frame it is handed
+# goes through _edge, which restores the dtypes the rows were loaded with.
+
+
+def _small_int(lo: int, hi: int):
+    for t in (np.int8, np.int16, np.int32):
+        i = np.iinfo(t)
+        if i.min <= lo and hi <= i.max:
+            return t
+    return None
+
+
+def _shrink(df: pd.DataFrame, inplace: bool = False) -> tuple[pd.DataFrame, dict]:
+    """Numeric columns in the smallest dtype that holds every value exactly
+    (checked: nothing is lost); the frame and the original dtype of every
+    column changed."""
+    upd, was = {}, {}
+    for c in df.columns:
+        if c in ("match_id", "split"):
+            continue
+        dt = df[c].dtype
+        if not isinstance(dt, np.dtype) or dt.kind not in "iuf" or not len(df):
+            continue
+        a = df[c].to_numpy()
+        if dt.kind in "iu":
+            t = _small_int(int(a.min()), int(a.max()))
+            if t is None or np.dtype(t).itemsize >= dt.itemsize:
+                continue
+            new = a.astype(t)
+        else:
+            if dt.itemsize <= 4:
+                continue
+            new = a.astype(np.float32)
+            if not np.array_equal(new.astype(dt), a, equal_nan=True):
+                continue
+        upd[c], was[c] = new, dt
+    if inplace:
+        for c, v in upd.items():
+            df[c] = v
+        return df, was
+    return (df.assign(**upd) if upd else df), was
+
+
+def _ids_cat(s: pd.Series, cats: pd.Index) -> pd.Categorical:
+    """Match ids as a categorical over `cats` (every development match id,
+    sorted). Raises if a row's match is not among them."""
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        at = cats.get_indexer(pd.Index(bl._obj(s.cat.categories), dtype=object))
+        at = np.append(at.astype(np.int32), np.int32(-1))      # code -1 stays -1
+        new = at[s.cat.codes.to_numpy()]
+    else:
+        f, uniq = pd.factorize(pd.Series(bl._obj(s)))
+        at = cats.get_indexer(pd.Index(bl._obj(uniq), dtype=object))
+        new = np.where(f >= 0, at[np.maximum(f, 0)] if len(at) else -1, -1)
+    lost = (new < 0) & s.notna().to_numpy()
+    if lost.any():
+        raise ValueError(f"{int(lost.sum()):,} rows belong to matches that are not in the "
+                         f"development index")
+    return pd.Categorical.from_codes(new.astype(np.int32), categories=cats)
+
+
+def _internal(df: pd.DataFrame, cats: pd.Index, loaded: dict | None = None,
+              inplace: bool = False) -> tuple[pd.DataFrame, dict]:
+    """The gate's copy of rounds or events (match ids recoded, numbers
+    shrunk) and the dtypes _edge restores: those it was `loaded` with if
+    given, else those it had."""
+    if "match_id" not in df.columns:
+        return df, dict(loaded or {})
+    was = {"match_id": df["match_id"].dtype}
+    ids = _ids_cat(df["match_id"], cats)
+    if inplace:
+        df["match_id"] = ids
+    else:
+        df = df.assign(match_id=ids)
+    df, w = _shrink(df, inplace=inplace)
+    was.update(w)
+    if loaded:
+        was.update({c: d for c, d in loaded.items() if c in df.columns and c != "split"})
+    return df, was
+
+
+def _edge(df: pd.DataFrame, was: dict, prune: bool = True) -> pd.DataFrame:
+    """A frame as candidate code sees it: every column in the dtype it was
+    loaded with (match ids as loaded: strings or a categorical) and, with
+    prune, categoricals holding only the categories they use."""
+    if not isinstance(df, pd.DataFrame) or not len(df.columns):
+        return df
+    starts = was.get("__starts__")
+    if starts is not None and "started_at" not in df.columns:
+        # Stored once per match, not per row (see _drop_derived).
+        cols = [c for c in was["__columns__"] if c in df.columns or c == "started_at"]
+        df = df.copy(deep=False)
+        df.insert(cols.index("started_at"), "started_at",
+                  starts[df["match_id"].cat.codes.to_numpy()])
+    upd = {}
+    for c in df.columns:
+        s = df[c]
+        dt = was.get(c)
+        cat = isinstance(s.dtype, pd.CategoricalDtype)
+        if dt is not None and s.dtype != dt and not isinstance(dt, pd.CategoricalDtype):
+            if cat and dt == object:
+                upd[c] = pd.Series(bl._obj(s), index=s.index, dtype=object)
+            else:
+                upd[c] = s.astype(dt)
+        elif cat and prune:
+            upd[c] = s.cat.remove_unused_categories()
+    return df.assign(**upd) if upd else df
+
+
+def _drop_derived(df: pd.DataFrame, was: dict, index: pd.DataFrame, cats: pd.Index,
+                  inplace: bool) -> pd.DataFrame:
+    """Events carry their match's start time on every row: when every row's
+    equals its match's (checked), the column is dropped and _edge puts it
+    back from one start time per match."""
+    if "started_at" not in df.columns or not len(df) or "match_id" not in df.columns:
+        return df
+    st = pd.Series(index["started_at"].to_numpy(np.int64), index=bl._obj(index["match_id"]))
+    st = st[~st.index.duplicated()]
+    starts = st.reindex(cats).to_numpy()
+    if np.isnan(starts).any() if starts.dtype.kind == "f" else False:
+        return df
+    starts = starts.astype(np.int64)
+    if not np.array_equal(df["started_at"].to_numpy(np.int64),
+                          starts[df["match_id"].cat.codes.to_numpy()]):
+        return df
+    was["__starts__"] = starts
+    was["__columns__"] = [c for c in df.columns if c != "split"]
+    if inplace:
+        df.drop(columns="started_at", inplace=True)
+        return df
+    return df.drop(columns="started_at")
+
+
+def _release() -> None:
+    """Hand freed memory back: collect reference cycles (a frame in one is
+    only freed by the collector) and empty the Arrow pool."""
+    import gc
+    gc.collect()
+    try:
+        import pyarrow as pa
+        pa.default_memory_pool().release_unused()
+    except ImportError:
+        pass
+
+
+def _member(values, ids) -> np.ndarray:
+    """_isin, by category code when `values` is a categorical: no object
+    copy of millions of rows."""
+    if isinstance(getattr(values, "dtype", None), pd.CategoricalDtype):
+        cats = values.cat.categories
+        tbl = np.zeros(len(cats) + 1, bool)
+        at = cats.get_indexer(pd.Index(bl._obj(list(ids)), dtype=object))
+        tbl[at[at >= 0]] = True
+        return tbl[values.cat.codes.to_numpy()]
+    return _isin(values, ids)
+
+
+def _id_codes(s, cats: pd.Index) -> np.ndarray:
+    """Integer codes of match ids against `cats`; an id not among them gets
+    its own code from len(cats) on; a missing id -1."""
+    if isinstance(s.dtype, pd.CategoricalDtype) and s.cat.categories.equals(cats):
+        return s.cat.codes.to_numpy().astype(np.int64)
+    f, uniq = pd.factorize(s if isinstance(s.dtype, pd.CategoricalDtype)
+                           else pd.Series(bl._obj(s)))
+    at = cats.get_indexer(pd.Index(bl._obj(uniq), dtype=object)).astype(np.int64)
+    new = np.flatnonzero(at < 0)
+    at[new] = len(cats) + np.arange(len(new))
+    return np.where(f >= 0, at[np.maximum(f, 0)] if len(at) else -1, -1)
+
+
+def _pack(left: list, right: list | None = None):
+    """One int64 per row from integer key columns (mixed radix over the
+    values' joint range), for `left` and, on the same scale, `right`; None
+    if the ranges are too wide to fit."""
+    right = right or []
+    n_l = len(left[0]) if left else 0
+    kl = np.zeros(n_l, np.int64)
+    kr = np.zeros(len(right[0]) if right else 0, np.int64)
+    mult = 1
+    for i in reversed(range(len(left))):
+        a = np.asarray(left[i], np.int64)
+        b = np.asarray(right[i], np.int64) if right else np.zeros(0, np.int64)
+        both = [x for x in (a, b) if len(x)]
+        if not both:
+            continue
+        lo = min(int(x.min()) for x in both)
+        span = max(int(x.max()) for x in both) - lo + 1
+        kl += (a - lo) * mult
+        if right:
+            kr += (b - lo) * mult
+        mult *= span
+        if mult >= 2**62:
+            return None
+    return (kl, kr) if right else kl
+
+
+def _first_of_each(key: np.ndarray) -> np.ndarray:
+    """True at the first occurrence (in row order) of each key."""
+    order = np.argsort(key, kind="stable")
+    srt = key[order]
+    first = np.ones(len(key), bool)
+    if len(key) > 1:
+        first[order[1:][srt[1:] == srt[:-1]]] = False
+    return first
+
+
+def _str_ids(s) -> np.ndarray:
+    """s.astype(str) as an object array, one string object per distinct id
+    (millions of fresh copies of a few thousand ids cost hundreds of MB)."""
+    f, uniq = pd.factorize(s, use_na_sentinel=False)
+    u = pd.Series(np.asarray(uniq, dtype=object), dtype=object).astype(str).to_numpy(
+        dtype=object)
+    return u[f] if len(f) else np.zeros(0, object)
+
+
+class _ByMatch:
+    """Row positions of each match in a big table, by match code: the rows
+    of a few matches are gathered without a dict of arrays per match."""
+
+    def __init__(self, codes: np.ndarray, n: int):
+        codes = np.asarray(codes)
+        order = np.argsort(codes, kind="stable")
+        self.skip = int((codes < 0).sum())
+        self.start = np.zeros(n + 1, np.int64)
+        np.cumsum(np.bincount(codes[codes >= 0].astype(np.int64), minlength=n),
+                  out=self.start[1:])
+        # Rows usually come a match at a time: then each match is one run of
+        # positions, and no order array need be kept.
+        b = self.skip + self.start
+        cnt = np.diff(self.start)
+        has = np.flatnonzero(cnt)
+        first = order[b[has]] if len(has) else np.zeros(0, np.int64)
+        last = order[b[has + 1] - 1] if len(has) else np.zeros(0, np.int64)
+        if np.array_equal(last - first + 1, cnt[has]):
+            self.first = np.zeros(n, np.int64)
+            self.first[has] = first
+            self.count = cnt
+            self.order = None
+        else:
+            self.order = order.astype(np.int32) if len(order) < 2**31 else order
+        del order
+
+    def rows(self, codes) -> np.ndarray:
+        """Positions of the rows of the matches with these codes, sorted."""
+        c = np.asarray(codes, np.int64)
+        c = c[(c >= 0) & (c < len(self.start) - 1)]
+        if not len(c):
+            return np.zeros(0, np.int64)
+        if self.order is None:
+            return np.sort(np.concatenate([np.arange(self.first[k], self.first[k] + self.count[k])
+                                           for k in c])).astype(np.int64)
+        b = self.skip + self.start
+        return np.sort(np.concatenate([self.order[b[k]:b[k + 1]] for k in c])).astype(np.int64)
+
+
+def _rows_by_match(states: pd.DataFrame) -> dict:
+    """match id -> row positions in `states`, in match-id order."""
+    s = states["match_id"]
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        g = pd.Series(np.arange(len(s))).groupby(s.cat.codes.to_numpy(), sort=True).indices
+        cats = s.cat.categories
+        return {cats[int(c)]: rows for c, rows in g.items() if c >= 0}
+    return states.groupby(bl._obj(s), sort=True).indices
+
+
+def _stack(parts: list[dict]) -> pd.DataFrame:
+    """One frame from parts given as {column: Series}, built a column at a
+    time with each part's column let go of as it is used, so the table is
+    never held twice."""
+    out = pd.DataFrame(index=pd.RangeIndex(sum(len(next(iter(p.values()))) for p in parts
+                                               if p)))
+    for c in list(parts[0]):
+        vals = [p.pop(c) for p in parts]
+        if all(isinstance(v.dtype, pd.CategoricalDtype) for v in vals):
+            col = pd.api.types.union_categoricals([v.array for v in vals], ignore_order=True)
+        elif any(isinstance(v.dtype, pd.CategoricalDtype) or v.dtype == object for v in vals):
+            col = np.concatenate([bl._obj(v) for v in vals])
+        else:
+            col = np.concatenate([v.to_numpy() for v in vals])
+        del vals
+        out[c] = col
+        del col
+    return out
+
+
+# Real development data carries Riot match ids (UUIDs) and tens of thousands of
+# matches; synthetic test data carries neither. Data that looks real must come
+# with a run token (see judge and prepare).
+REAL_DATA_MIN_MATCHES = 20_000
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def _looks_real(index: pd.DataFrame) -> bool:
+    if len(index) >= REAL_DATA_MIN_MATCHES:
+        return True
+    return any(_UUID.match(str(m)) for m in bl._obj(index["match_id"].iloc[:200]))
 
 
 @dataclass
@@ -649,10 +1162,50 @@ class _Prepared:
     states: dict                 # split -> gate state table (keys, labels, groups)
     base: dict                   # split -> baseline p aligned to states[split]
     baseline_model: dict
+    cats: pd.Index | None = None  # every development match id, sorted (_ids_cat)
+    dtypes: dict = field(default_factory=dict)   # "rounds"/"events" -> see _edge
+    rows: dict = field(default_factory=dict)     # "rounds"/"events" -> _ByMatch
+    removed: dict = field(default_factory=dict)  # phantom rounds/states removed, by split
 
 
 BASELINE_FEATURES = bl.ROUND_INPUTS
 BASELINE_LABELS = bl.LABEL_COLS
+
+
+def _round_key(df: pd.DataFrame, cats: pd.Index) -> np.ndarray:
+    return _id_codes(df["match_id"], cats) * 4096 + df["round_no"].to_numpy(np.int64)
+
+
+def _drop_phantoms(rounds: pd.DataFrame, events: pd.DataFrame, cats: pd.Index):
+    """Every round never played (a surrender's padding) and its events
+    removed. Returns (rounds, events, surrender_keys, n_removed by
+    split), the keys being (match, round) of the moments of surrender (the
+    unplayed rounds whose state is valid), which leave the state tables too."""
+    if not {"post_played", "post_state_valid"} <= set(rounds.columns):
+        raise ValueError("the gate needs post_played and post_state_valid to remove "
+                         "phantom rounds (it always loads them)")
+    played = rounds["post_played"].astype(bool).to_numpy()
+    valid = rounds["post_state_valid"].astype(bool).to_numpy()
+    ph = _round_key(rounds[~played & valid], cats)
+    gone = rounds[~played]
+    n = ({str(k): int(v) for k, v in gone["split"].astype(str).value_counts().items()}
+         if "split" in gone else {"all": int(len(gone))})
+    if played.all():
+        return rounds, events, ph, n
+    lost = _round_key(gone, cats)
+    rounds = rounds[played].reset_index(drop=True)
+    if len(events) and "match_id" in events.columns:
+        # Keys only for the events of matches with an unplayed round (a few
+        # thousand), not for all 27.7 million events.
+        ec = _id_codes(events["match_id"], cats)
+        near = np.flatnonzero(np.isin(ec, np.unique(lost // 4096)))
+        if len(near):
+            k = np.isin(ec[near] * 4096 + events["round_no"].to_numpy(np.int64)[near], lost)
+            if k.any():
+                drop = np.zeros(len(events), bool)
+                drop[near[k]] = True
+                events = events[~drop].reset_index(drop=True)
+    return rounds, events, ph, n
 
 
 def _match_states(frame, index: pd.DataFrame) -> pd.DataFrame:
@@ -665,14 +1218,45 @@ def _match_states(frame, index: pd.DataFrame) -> pd.DataFrame:
 
 
 def prepare(kind: str, data: DevData) -> _Prepared:
-    """Fit the baseline on train and build the gate's own state tables."""
+    """Fit the baseline on train and build the gate's own state tables.
+    Development data needs its run's token; so does synthetic-looking data
+    that is the size of real data or carries real match ids."""
+    _check_access(data, allow=("issued", "judging"))
+    return _prepare(kind, data)
+
+
+def _prepare(kind: str, data: DevData, consume: bool = False) -> _Prepared:
+    """consume=True (judge's own call, on data nobody else holds): the raw
+    frames are marked in place and let go of, never copied whole."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}, not {kind!r}")
     index = _with_split(data.index)
     eligible = index[index["eligible"].astype(bool)] if "eligible" in index else index
-    rounds = _with_split(data.rounds)
-    events = _with_split(data.events) if len(data.events) else data.events
-    rounds = rounds[_isin(rounds["match_id"], eligible["match_id"])]
+    cats = pd.Index(sorted(set(bl._obj(index["match_id"]))), dtype=object)
+    loaded = getattr(data, "dtypes", None) or {}
+    rounds = _with_split(data.rounds, compact=True, inplace=consume)
+    events = (_with_split(data.events, compact=True, inplace=consume) if len(data.events)
+              else data.events)
+    if consume:
+        data.rounds = data.events = None
+        # Each split's rows contiguous (a stable sort, so the order within a
+        # split is unchanged): the training rows and the rest are then views
+        # of one table, never copies of it (see _learning).
+        rounds, events = _by_split(rounds), _by_split(events)
+    rounds, r_was = _internal(rounds, cats, loaded.get("rounds"), inplace=consume)
+    events, e_was = _internal(events, cats, loaded.get("events"), inplace=consume)
+    events = _drop_derived(events, e_was, index, cats, inplace=consume)
+    keep = _member(rounds["match_id"], bl._obj(eligible["match_id"]))
+    if not keep.all():
+        rounds = rounds[keep].reset_index(drop=True)
+    removed = {}
+    rounds, events, ph, n_rounds = _drop_phantoms(rounds, events, cats)
+    removed["rounds"] = n_rounds
+    rows = {"rounds": _ByMatch(rounds["match_id"].cat.codes.to_numpy(), len(cats))}
+    if "match_id" in events.columns:
+        rows["events"] = _ByMatch(events["match_id"].cat.codes.to_numpy(), len(cats))
+    _release()
+    _mem("prepare: compact rounds and events")
     matches = pd.DataFrame({"match_id": bl._obj(eligible["match_id"]),
                             "started_at": eligible["started_at"].to_numpy(np.int64),
                             "map": bl._obj(eligible["map"])})
@@ -689,9 +1273,13 @@ def prepare(kind: str, data: DevData) -> _Prepared:
 
     states, base, model = {}, {}, {}
     if kind == "match":
+        removed["states"] = {}
         for sp in ("train", "val", "test"):
             s = _match_states(frame_rows(sp), eligible)
-            states[sp] = s[_split_of(s) == sp].reset_index(drop=True)
+            s = s[_split_of(s) == sp]
+            gone = np.isin(_round_key(s, cats), ph)
+            removed["states"][sp] = int(gone.sum())
+            states[sp] = s[~gone].reset_index(drop=True)
         tr = states["train"]
         b1 = bl.ScoreTable().fit(tr["own"].to_numpy(), tr["opp"].to_numpy(),
                                  tr["attacking"].to_numpy(), tr["map"].to_numpy(),
@@ -702,9 +1290,8 @@ def prepare(kind: str, data: DevData) -> _Prepared:
             base[sp] = b1.predict_frame(st) if len(st) else np.zeros(0)
     else:
         for sp in ("train", "val", "test"):
-            r = rounds[rounds["split"] == sp]
-            e = events[events["split"] == sp] if len(events) else events
-            states[sp] = round_state_grid(r, e)
+            states[sp] = _gate_grid(_part(rounds, sp), events, rows.get("events"), cats)
+            _mem(f"prepare: {sp} grid")
         table = SituationTable().fit(states["train"], states["train"]["y"])
         rtr = bl.round_rows(frame_rows("train"))
         r1 = bl.EconLogit().fit(rtr[_split_of(rtr) == "train"])
@@ -715,15 +1302,18 @@ def prepare(kind: str, data: DevData) -> _Prepared:
             rr = bl.round_rows(frame_rows(sp))
             rr = rr[_split_of(rr) == sp]
             if len(rr) and len(st):
-                q = pd.DataFrame({"match_id": bl._obj(rr["match_id"]),
+                q = pd.DataFrame({"code": _id_codes(rr["match_id"], cats),
                                   "round_no": rr["round_no"].to_numpy(np.int64),
                                   "r1": r1.predict(rr)})
-                r1p = st[["match_id", "round_no"]].merge(
-                    q, on=["match_id", "round_no"], how="left")["r1"].to_numpy()
+                left = pd.DataFrame({"code": _id_codes(st["match_id"], cats),
+                                     "round_no": st["round_no"].to_numpy(np.int64)})
+                r1p = left.merge(q, on=["code", "round_no"], how="left")["r1"].to_numpy()
                 start = st["t_ms"].to_numpy() == 0
                 p = np.where(start, r1p, p)
             base[sp] = p
-    return _Prepared(kind, index, rounds, events, matches, states, base, model)
+    _release()
+    return _Prepared(kind, index, rounds, events, matches, states, base, model, cats=cats,
+                     dtypes={"rounds": r_was, "events": e_was}, rows=rows, removed=removed)
 
 
 # ---------------------------------------------------------------------------
@@ -742,7 +1332,7 @@ def _read_table(src) -> pd.DataFrame:
 
 
 def _normalise_keys(df: pd.DataFrame, keys: list) -> pd.DataFrame:
-    out = pd.DataFrame({"match_id": df["match_id"].astype(str).to_numpy(dtype=object)})
+    out = pd.DataFrame({"match_id": _str_ids(df["match_id"])})
     for k in keys[1:]:
         v = pd.to_numeric(df[k], errors="coerce")
         if v.isna().any() or (v != np.round(v)).any():
@@ -765,9 +1355,31 @@ def read_predictions(src, kind: str) -> tuple[pd.DataFrame, list[str]]:
 
 
 def _align(states: pd.DataFrame, preds: pd.DataFrame, keys: list) -> np.ndarray:
-    """p for every row of `states` (NaN where the candidate gave none)."""
-    left = states[keys].reset_index(drop=True)
-    return left.merge(preds[keys + ["p"]], on=keys, how="left")["p"].to_numpy(np.float64)
+    """p for every row of `states` (NaN where the candidate gave none). The
+    match ids are joined as integer codes: same matches, far less memory."""
+    lm = states["match_id"]
+    cats = (lm.cat.categories if isinstance(lm.dtype, pd.CategoricalDtype)
+            else pd.Index(pd.unique(bl._obj(lm)), dtype=object))
+    lc = [_id_codes(lm, cats)] + [states[k].to_numpy(np.int64) for k in keys[1:]]
+    rc = [_id_codes(preds["match_id"], cats)] + [preds[k].to_numpy(np.int64)
+                                                 for k in keys[1:]]
+    rp = preds["p"].to_numpy(np.float64)
+    packed = _pack(lc, rc)
+    if packed is None:                      # key ranges too wide: a plain join
+        on = ["_c", *keys[1:]]
+        left = pd.DataFrame(dict(zip(on, lc)))
+        right = pd.DataFrame(dict(zip(on, rc))).assign(p=rp)
+        return left.merge(right, on=on, how="left")["p"].to_numpy(np.float64)
+    kl, kr = packed
+    del lc, rc
+    order = np.argsort(kr, kind="stable")
+    srt = kr[order]
+    out = np.full(len(kl), np.nan)
+    if len(srt):
+        at = np.minimum(np.searchsorted(srt, kl), len(srt) - 1)
+        hit = srt[at] == kl
+        out[hit] = rp[order[at[hit]]]
+    return out
 
 
 def _ids(src) -> list[str]:
@@ -807,27 +1419,35 @@ class _Pool:
     def __init__(self, prep: _Prepared, matches: pd.DataFrame):
         self.prep = prep
         self.matches = matches
-        self.r_by = prep.rounds.groupby(bl._obj(prep.rounds["match_id"])).indices
-        self.e_by = (prep.events.groupby(bl._obj(prep.events["match_id"])).indices
-                     if len(prep.events) else {})
+        self.cats = prep.cats
+        self.r_rows = prep.rows["rounds"]
+        self.e_rows = prep.rows.get("events")
         self.m_by = matches.groupby(bl._obj(matches["match_id"])).indices
 
-    def raw(self, mids, states: pd.DataFrame) -> Inputs:
-        rp = np.concatenate([self.r_by.get(m, np.zeros(0, np.int64)) for m in mids])
-        ep = np.concatenate([self.e_by.get(m, np.zeros(0, np.int64)) for m in mids]) \
-            if self.e_by else np.zeros(0, np.int64)
+    def raw(self, mids, states: pd.DataFrame, last_round: int | None = None) -> Inputs:
+        """The rounds, events and match rows of `mids` (positions sorted), in
+        the dtypes they were loaded with, and `states`. With last_round, only
+        rounds up to it, selected before anything is copied."""
+        mc = self.cats.get_indexer(pd.Index(bl._obj(list(mids)), dtype=object))
+        rp = self.r_rows.rows(mc)
+        ep = self.e_rows.rows(mc) if self.e_rows is not None else np.zeros(0, np.int64)
         mp = np.concatenate([self.m_by.get(m, np.zeros(0, np.int64)) for m in mids])
-        r = self.prep.rounds.iloc[np.sort(rp)].drop(columns="split").reset_index(drop=True)
-        e = (self.prep.events.iloc[np.sort(ep)].drop(columns="split", errors="ignore")
-             .reset_index(drop=True))
+        if last_round is not None:
+            rp = rp[self.prep.rounds["round_no"].to_numpy()[rp] <= last_round]
+            if len(ep):
+                ep = ep[self.prep.events["round_no"].to_numpy()[ep] <= last_round]
+        dt = self.prep.dtypes
+        r = _edge(self.prep.rounds.iloc[rp].drop(columns="split"),
+                  dt.get("rounds", {})).reset_index(drop=True)
+        e = _edge(self.prep.events.iloc[ep].drop(columns="split", errors="ignore"),
+                  dt.get("events", {})).reset_index(drop=True)
         m = self.matches.iloc[np.sort(mp)].reset_index(drop=True)
-        for df in (r, e, m):
-            for c in df.select_dtypes("category"):
-                df[c] = df[c].cat.remove_unused_categories()
+        for c in m.select_dtypes("category"):
+            m[c] = m[c].cat.remove_unused_categories()
         return Inputs(r, e, m, states.reset_index(drop=True).copy())
 
-    def plain(self, mids, states) -> Inputs:
-        x = self.raw(mids, states)
+    def plain(self, mids, states, last_round: int | None = None) -> Inputs:
+        x = self.raw(mids, states, last_round)
         return Inputs(_plain(x.rounds), _plain(x.events), _plain(x.matches), x.states)
 
 
@@ -859,22 +1479,25 @@ def _truncate(x: Inputs, r: int, t: int | None) -> Inputs:
 class _Disguise:
     """Fresh match ids and start times shifted by whole weeks, applied the
     same way to every frame of an input, and to labels."""
-    ids: dict
+    ids: dict | None              # None: ids kept
     shift: int
 
     @classmethod
-    def make(cls, all_ids, rng) -> "_Disguise":
-        ids = list(dict.fromkeys(str(m) for m in all_ids))
-        new: list[str] = []
-        seen: set[str] = set()
+    def make(cls, all_ids, rng, shift: int | None = None) -> "_Disguise":
+        """Fresh ids, order-preserving: the sorted fresh ids go to the sorted
+        old ids, so sorting by match id gives the same order before and after."""
+        ids = sorted(set(str(m) for m in all_ids))
+        new: set[str] = set()
         while len(new) < len(ids):
-            for v in rng.integers(0, 2**62, size=len(ids) - len(new)):
-                t = f"g{int(v):016x}"
-                if t not in seen:
-                    seen.add(t)
-                    new.append(t)
-        weeks = int(rng.integers(1, DISGUISE_MAX_WEEKS + 1))
-        return cls(dict(zip(ids, new)), -7 * DAY * weeks)
+            new.update(f"g{int(v):016x}" for v in
+                       rng.integers(0, 2**62, size=len(ids) - len(new)))
+        if shift is None:
+            shift = -7 * DAY * int(rng.integers(1, DISGUISE_MAX_WEEKS + 1))
+        return cls(dict(zip(ids, sorted(new))), shift)
+
+    @classmethod
+    def identity(cls) -> "_Disguise":
+        return cls(None, 0)
 
     def _ids_of(self, s: pd.Series) -> pd.Series:
         if isinstance(s.dtype, pd.CategoricalDtype):
@@ -888,10 +1511,11 @@ class _Disguise:
         if not isinstance(df, pd.DataFrame) or not len(df):
             return df
         upd = {}
-        if "match_id" in df.columns:
+        if "match_id" in df.columns and self.ids is not None:
             upd["match_id"] = self._ids_of(df["match_id"])
         if "started_at" in df.columns and self.shift:
-            upd["started_at"] = df["started_at"] + self.shift
+            upd["started_at"] = pd.Series(df["started_at"].to_numpy(np.int64) + self.shift,
+                                          index=df.index)
         return df.assign(**upd) if upd else df
 
     def inputs(self, x: Inputs) -> Inputs:
@@ -940,7 +1564,7 @@ def _run(fn, x: Inputs, keys: list) -> np.ndarray:
     got["p"] = pd.to_numeric(out["p"], errors="coerce").to_numpy(np.float64)
     if got.duplicated(keys).any():
         raise CandidateError("predict returned duplicate states")
-    want["match_id"] = want["match_id"].astype(str).to_numpy(dtype=object)
+    want["match_id"] = _str_ids(want["match_id"])
     p = _align(want, got, keys)
     if np.isnan(p).any():
         raise CandidateError(f"predict gave no finite p for {int(np.isnan(p).sum())} "
@@ -968,9 +1592,10 @@ def _not_run(names_rules, why) -> list[Requirement]:
     return [Requirement(n, r, "NOT RUN", why) for n, r in names_rules]
 
 
-ALL_REQUIREMENTS = (("predictions", "contract"), ("slice", "6"), ("declared", "6"),
+ALL_REQUIREMENTS = (("predictions", "contract"), ("surrender", "contract"), ("slice", "6"), ("declared", "6"),
                     ("consistency", "3"), ("no_future", "3"), ("antisymmetry", "4"),
-                    ("refit", "3"), ("shuffled", "5"), ("opening", "7"), ("sanity", "7"),
+                    ("refit", "3"), ("half_refit", "3"), ("shuffled", "5"), ("opening", "7"),
+                    ("sanity", "7"),
                     ("calibration", "2"), ("primary", "1"))
 
 
@@ -1000,14 +1625,15 @@ def _max_abs(a, b) -> float:
 def _rerun_all(fn, pool: "_Pool", states: pd.DataFrame, keys: list,
                disguise: "_Disguise") -> np.ndarray:
     """`fn` on every match of `states` (disguised, CHUNK_MATCHES at a time);
-    p aligned to the rows of `states`."""
+    p aligned to the rows of `states`. Every re-run of the candidate's code
+    over many matches goes through here, so its memory is bounded by a chunk."""
     out = np.full(len(states), np.nan)
-    by = states.groupby(bl._obj(states["match_id"]), sort=True).indices
+    by = _rows_by_match(states)
     mids = list(by)
     for lo in range(0, len(mids), CHUNK_MATCHES):
         part = mids[lo:lo + CHUNK_MATCHES]
         rows = np.concatenate([by[m] for m in part])
-        st = states.iloc[rows][keys]
+        st = _key_dtypes(states.iloc[rows], keys)
         out[rows] = _run(fn, disguise.inputs(pool.raw(part, st)), keys)
     return out
 
@@ -1024,229 +1650,783 @@ def _call_fit(fit, *args):
 @dataclass
 class _Learning:
     """What the gate hands the candidate's learner: the declared training
-    matches with their true labels, and validation (to predict on)."""
+    matches, cut from the gate's own frames, with their true labels. x_tr
+    holds the gate's compact rows; inputs() builds what fit is handed."""
     x_tr: Inputs
     lab_tr: pd.DataFrame
     day_tr: np.ndarray
-    x_val: Inputs
-    lab_val: pd.DataFrame
-    day_val: np.ndarray
+    was: dict = field(default_factory=dict)        # "rounds"/"events" -> see _edge
+
+    def inputs(self, d: "_Disguise | None" = None) -> Inputs:
+        """The training inputs in the dtypes they were loaded with (state
+        keys plain: match ids as strings, integers int64), disguised by d if
+        given. Built per call, so the gate holds only the compact rows."""
+        x = Inputs(_edge(self.x_tr.rounds, self.was.get("rounds", {}), prune=False),
+                   _edge(self.x_tr.events, self.was.get("events", {}), prune=False),
+                   self.x_tr.matches, self.x_tr.states)
+        if d is not None:
+            x = d.inputs(x)
+        return Inputs(x.rounds, x.events, x.matches,
+                      _key_dtypes(x.states, list(x.states.columns)))
 
 
-def _labels_for(prep: "_Prepared", kind: str, mids) -> tuple[pd.DataFrame, np.ndarray]:
-    mids = set(mids)
-    if kind == "match":
-        idx = prep.index[_isin(prep.index["match_id"], mids)]
-        if "eligible" in idx:
-            idx = idx[idx["eligible"].astype(bool)]
-        lab = pd.DataFrame({"match_id": bl._obj(idx["match_id"]),
-                            "y": (bl._obj(idx["winner"]) == "Blue").astype(np.int8)})
-        day = idx["started_at"].to_numpy(np.int64) // DAY
-    else:
-        st = pd.concat([prep.states[sp] for sp in ("train", "val", "test")],
-                       ignore_index=True)
-        st = st[_isin(st["match_id"], mids)].drop_duplicates(["match_id", "round_no"])
-        lab = pd.DataFrame({"match_id": bl._obj(st["match_id"]),
-                            "round_no": st["round_no"].to_numpy(np.int64),
-                            "y": st["y"].to_numpy(np.int8)})
-        day = st["started_at"].to_numpy(np.int64) // DAY
-    return lab.reset_index(drop=True), day
+def _key_dtypes(st: pd.DataFrame, keys) -> pd.DataFrame:
+    """State keys as handed to candidate code: match_id, then int64 integers
+    (the gate stores them compactly)."""
+    m = st["match_id"]
+    cols = {"match_id": (np.asarray(bl._obj(m), dtype=object)
+                         if isinstance(m.dtype, pd.CategoricalDtype) else m.to_numpy(copy=True))}
+    for k in keys[1:]:
+        cols[k] = st[k].to_numpy(np.int64, copy=True)
+    ids = cols.pop("match_id")
+    out = pd.DataFrame(cols, index=st.index, copy=False)
+    # Plain Python strings (object), one per match shared by its rows: the
+    # inferred Arrow string dtype would copy every row's bytes.
+    out.insert(0, "match_id", pd.Series(ids, index=st.index, copy=False,
+                                        dtype=object if isinstance(m.dtype, pd.CategoricalDtype)
+                                        else m.dtype))
+    return out
 
 
-def _inputs_for(prep: "_Prepared", matches: pd.DataFrame, mids, keys,
-                states: pd.DataFrame | None = None) -> Inputs:
-    mids = set(mids)
-    r = prep.rounds[_isin(prep.rounds["match_id"], mids)].drop(columns="split")
-    ev = prep.events
-    e = ev[_isin(ev["match_id"], mids)].drop(columns="split", errors="ignore") \
-        if len(ev) else ev
-    if states is None:
-        st = pd.concat([prep.states[sp] for sp in ("train", "val", "test")],
-                       ignore_index=True)
-        states = st[_isin(st["match_id"], mids)]
+def _part(df: pd.DataFrame, which: str, invert: bool = False) -> pd.DataFrame:
+    """The rows of one split (or all but it): a view, not a copy, when they
+    are contiguous, as judge's own tables are (see _prepare)."""
+    if not len(df) or "split" not in df:
+        return df
+    sel = (df["split"] == which).to_numpy()
+    if invert:
+        sel = ~sel
+    at = np.flatnonzero(sel)
+    if not len(at):
+        return df.iloc[:0]
+    if at[-1] - at[0] + 1 == len(at):
+        return df.iloc[at[0]: at[-1] + 1]
+    return df[sel]
+
+
+def _learning(prep: "_Prepared", matches: pd.DataFrame, kind: str, keys,
+              train_ids) -> _Learning:
+    """The declared training matches as the gate hands them to fit. Every
+    declared id must be an eligible development match in the training slice:
+    the refit trains on exactly these, so none may be dropped silently."""
+    idx = prep.index
+    ok = idx["split"].astype(str).to_numpy() == "train"
+    if "eligible" in idx:
+        ok &= idx["eligible"].astype(bool).to_numpy()
+    allowed = set(bl._obj(idx.loc[ok, "match_id"]))
+    ids = list(dict.fromkeys(str(m) for m in train_ids))
+    bad = [m for m in ids if m not in allowed]
+    if bad:
+        raise CandidateError(
+            f"{len(bad):,} declared training ids are not eligible development matches "
+            f"of the training slice, so the gate cannot hand them to fit: "
+            + ", ".join(map(str, bad[:5])) + (" ..." if len(bad) > 5 else ""))
+    if not ids:
+        raise CandidateError("no training match ids declared")
+    mids = set(ids)
+
+    def only(df):
+        """The declared matches' rows, from the training slice (a view when
+        the slice is contiguous and every match in it is declared)."""
+        if not len(df):
+            return df
+        df = _part(df, "train")
+        keep = _member(df["match_id"], mids)
+        return df if keep.all() else df[keep]
+    r = only(prep.rounds).drop(columns="split")
+    e = only(prep.events).drop(columns="split", errors="ignore") if len(prep.events) \
+        else prep.events
+    st = prep.states["train"]
+    keep = _member(st["match_id"], mids)
+    st = st if keep.all() else st[keep]
     m = matches[_isin(matches["match_id"], mids)]
-    return Inputs(r.reset_index(drop=True), e.reset_index(drop=True) if len(e) else e,
-                  m.reset_index(drop=True), states[keys].reset_index(drop=True))
+    if kind == "match":
+        i = idx[_isin(idx["match_id"], mids)]
+        lab = pd.DataFrame({"match_id": bl._obj(i["match_id"]),
+                            "y": (bl._obj(i["winner"]) == "Blue").astype(np.int8)})
+        day = i["started_at"].to_numpy(np.int64) // DAY
+    else:
+        s = st[st["t_ms"].to_numpy() == 0]    # each played round's first state
+        lab = pd.DataFrame({"match_id": bl._obj(s["match_id"]),
+                            "round_no": s["round_no"].to_numpy(np.int64),
+                            "y": s["y"].to_numpy(np.int8)})
+        day = s["started_at"].to_numpy(np.int64) // DAY
+    # The state keys in their own (compact) arrays, so that the gate's
+    # training state table can be let go of.
+    xs = pd.DataFrame({k: (st[k].array.copy() if k == "match_id" else st[k].to_numpy().copy())
+                       for k in keys})
+    x = Inputs(r.reset_index(drop=True), e.reset_index(drop=True) if len(e) else e,
+               m.reset_index(drop=True), xs)
+    return _Learning(x, lab.reset_index(drop=True), day,
+                     {k: prep.dtypes.get(k, {}) for k in ("rounds", "events")})
 
 
-def _learning(prep, matches, kind, keys, train_ids) -> _Learning:
-    eligible = set(bl._obj(prep.matches["match_id"]))
-    tr = [m for m in train_ids if m in eligible]
-    val_ids = list(pd.unique(bl._obj(prep.states["val"]["match_id"])))
-    lab_tr, day_tr = _labels_for(prep, kind, tr)
-    lab_val, day_val = _labels_for(prep, kind, val_ids)
-    return _Learning(_inputs_for(prep, matches, tr, keys), lab_tr, day_tr,
-                     _inputs_for(prep, matches, val_ids, keys, prep.states["val"]),
-                     lab_val, day_val)
+def training_inputs(data: DevData, kind: str, train_match_ids,
+                    prior=None) -> tuple[Inputs, pd.DataFrame]:
+    """Exactly what the gate's refit hands fit(inputs, labels), before the
+    disguise: the declared training matches cut from the gate's own frames
+    (with matches.prior_blue if a prior table is given), and their labels.
+    For builders: fit on disguise(*training_inputs(...)) and on the plain
+    inputs must give the same predictions, or the refit fails. Builds only
+    the training slice; judges nothing."""
+    if kind not in KINDS:
+        raise ValueError(f"kind must be one of {KINDS}, not {kind!r}")
+    index = _with_split(data.index)
+    eligible = index[index["eligible"].astype(bool)] if "eligible" in index else index
+    ids = set(_ids(train_match_ids))
+    keep = set(bl._obj(eligible["match_id"])) & ids
+    cats = pd.Index(sorted(set(bl._obj(index["match_id"]))), dtype=object)
+    loaded = getattr(data, "dtypes", None) or {}
+    rounds, r_was = _internal(_with_split(data.rounds, compact=True), cats,
+                              loaded.get("rounds"))
+    rounds = rounds[_member(rounds["match_id"], keep)].reset_index(drop=True)
+    events, e_was = data.events, dict(loaded.get("events") or {})
+    if len(events):
+        events, e_was = _internal(_with_split(events, compact=True), cats,
+                                  loaded.get("events"))
+        events = events[_member(events["match_id"], keep)].reset_index(drop=True)
+    matches = pd.DataFrame({"match_id": bl._obj(eligible["match_id"]),
+                            "started_at": eligible["started_at"].to_numpy(np.int64),
+                            "map": bl._obj(eligible["map"])})
+    if prior is not None:
+        src = prior.get("table") if isinstance(prior, dict) else prior
+        pt = _read_table(src)
+        have = dict(zip(pt["match_id"].astype(str), pd.to_numeric(pt["p"], errors="coerce")))
+        matches["prior_blue"] = (pd.Series(bl._obj(matches["match_id"])).map(have)
+                                 .to_numpy(np.float64))
+    rounds, events, ph, _ = _drop_phantoms(rounds, events, cats)
+    if kind == "match":
+        # States of every eligible match (score_states needs each frame match's
+        # winner), then the declared ones (_learning keeps those).
+        s = _match_states(data.frames["train"], eligible)
+        s = s[(_split_of(s) == "train") & _isin(s["match_id"], keep)]
+        st = s[~np.isin(_round_key(s, cats), ph)].reset_index(drop=True)
+    else:
+        ev_rows = _ByMatch(events["match_id"].cat.codes.to_numpy(), len(cats)) \
+            if len(events) else None
+        st = _gate_grid(_part(rounds, "train"), events, ev_rows, cats)
+    prep = _Prepared(kind, index, rounds, events, matches, {"train": st}, {}, {}, cats=cats,
+                     dtypes={"rounds": r_was, "events": e_was})
+    learn = _learning(prep, matches, kind, KEYS[kind], _ids(train_match_ids))
+    return learn.inputs(), learn.lab_tr
+
+
+def disguise(x: Inputs, labels: pd.DataFrame | None = None,
+             seed: int = 0) -> tuple[Inputs, pd.DataFrame | None]:
+    """A disguise like the gate's: fresh match ids (sorted fresh ids for the
+    sorted old ones, so the order by match id is kept) and start times
+    shifted a whole number of weeks. For builders checking that their fit
+    does not depend on match-id values or the calendar."""
+    ids = set()
+    for df in (x.matches, x.states, x.rounds, x.events):
+        if isinstance(df, pd.DataFrame) and "match_id" in df.columns:
+            m = df["match_id"]
+            # A categorical's unused categories are renamed too (training_inputs
+            # gives every development id as a category).
+            ids |= set(map(str, m.cat.categories) if isinstance(m.dtype, pd.CategoricalDtype)
+                       else bl._obj(m))
+    d = _Disguise.make(ids, np.random.default_rng(seed))
+    return d.inputs(x), (d.frame(labels) if labels is not None else None)
+
+
+def _newton_logit(X: np.ndarray, y: np.ndarray, iters: int = 50,
+                  ridge: float = 1e-6) -> np.ndarray:
+    """Logistic regression with no intercept, by Newton's method."""
+    beta = np.zeros(X.shape[1])
+    for _ in range(iters):
+        p = 1.0 / (1.0 + np.exp(-(X @ beta)))
+        g = X.T @ (y - p) - ridge * beta
+        h = X.T @ (X * (p * (1 - p))[:, None]) + ridge * np.eye(X.shape[1])
+        step = np.linalg.solve(h, g)
+        beta = beta + step
+        if np.max(np.abs(step)) < 1e-12:
+            break
+    return beta
+
+
+def _logit(p) -> np.ndarray:
+    p = np.clip(np.asarray(p, np.float64), 1e-9, 1 - 1e-9)
+    return np.log(p / (1 - p))
+
+
+def _prior_baseline(prep: "_Prepared", have: dict) -> tuple[dict, dict]:
+    """The baseline of a match model that declares a prior: B1 plus the
+    prior. A logistic fitted on train with two inputs, B1's logit and the
+    prior's logit, both for the perspective team, and no intercept, so it
+    stays antisymmetric. An honest prior's own skill is then part of the
+    baseline, not of the in-match gain. Validation states whose match has no
+    usable prior keep plain B1 (the declared check fails such a prior)."""
+    b1 = prep.baseline_model["B1"]
+
+    def feats(st):
+        b = b1.predict_frame(st) if len(st) else np.zeros(0)
+        pr = pd.Series(bl._obj(st["match_id"])).map(have).to_numpy(np.float64)
+        pv = np.where(st["blue_view"].to_numpy(bool), pr, 1 - pr)
+        ok = np.isfinite(pv) & (pv > 0) & (pv < 1)
+        return np.column_stack([_logit(b), _logit(np.where(ok, pv, 0.5))]), ok
+    tr = prep.states["train"]
+    X, ok = feats(tr)
+    beta = _newton_logit(X[ok], tr["y"].to_numpy(np.float64)[ok]) if ok.any() \
+        else np.array([1.0, 0.0])
+    out, one = {}, {}
+    for sp in ("val", "test"):
+        st = prep.states[sp]
+        if not len(st):
+            out[sp] = one[sp] = np.zeros(0)
+            continue
+        Xs, oks = feats(st)
+        out[sp] = np.where(oks, 1.0 / (1.0 + np.exp(-(Xs @ beta))), prep.base[sp])
+        # The prior at weight 1 on top of B1: no weight learned on train-era
+        # priors, so a train-era prior that was over-confident cannot shrink
+        # the validation-era prior's skill out of the baseline (review, E3).
+        one[sp] = np.where(oks, 1.0 / (1.0 + np.exp(-(Xs[:, 0] + Xs[:, 1]))), prep.base[sp])
+    return out, one, {"b1_logit_coef": float(beta[0]), "prior_logit_coef": float(beta[1]),
+                      "train_states": int(ok.sum())}
+
+
+def prior_manifest_path(table) -> Path:
+    """Where a prior table's manifest must be: <table stem>.manifest.json."""
+    t = Path(table)
+    return t.with_name(t.stem + ".manifest.json")
+
+
+def _check_prior(prior: dict, need: set, start_of: dict) -> tuple[dict | None, list, list, dict]:
+    """Read and check a declared prior: the table, its manifest, coverage
+    and range. Returns (match_id -> p, issues, notes, numbers)."""
+    issues, notes, numbers = [], [], {}
+    src = prior.get("table") if isinstance(prior, dict) else None
+    if prior.get("scheme") != PRIOR_SCHEME:
+        issues.append(f"prior scheme {prior.get('scheme')!r}: a prior must be "
+                      f"{PRIOR_SCHEME} out of fold")
+    if not isinstance(src, (str, Path)):
+        issues.append("the prior table must be a file (.csv or .parquet) with its "
+                      "manifest beside it, not an in-memory table")
+        return None, issues, notes, numbers
+    try:
+        path = confine(src, "prior table")
+        raw = _read_table(path)
+        if not {"match_id", "p", "fitted_through"} <= set(raw.columns):
+            raise CandidateError("prior table needs match_id, p, fitted_through")
+        pt = pd.DataFrame({"match_id": raw["match_id"].astype(str).to_numpy(dtype=object),
+                           "p": pd.to_numeric(raw["p"], errors="coerce").to_numpy(np.float64),
+                           "fitted_through": pd.to_numeric(raw["fitted_through"],
+                                                           errors="coerce")})
+    except (CandidateError, OSError, ValueError, AttributeError) as e:
+        issues.append(f"prior table unreadable: {e}")
+        return None, issues, notes, numbers
+    numbers["prior_table_sha256"] = _sha_file(path)
+    # The manifest: how the table was made, and what each fold saw.
+    mpath = prior_manifest_path(path)
+    try:
+        man = json.loads(confine(mpath, "prior manifest").read_text(encoding="utf-8"))
+        if not isinstance(man, dict):
+            raise ValueError("not a JSON object")
+    except (CandidateError, OSError, ValueError) as e:
+        issues.append(f"prior manifest {mpath.name} missing or unreadable ({e}); it must "
+                      f"record the producing command, the commit, the table's sha256 "
+                      f"and the fitted-through boundary of every fold")
+        man = None
+    if man is not None:
+        numbers["prior_manifest_sha256"] = _sha_file(mpath)
+        if man.get("sha256") != numbers["prior_table_sha256"]:
+            issues.append("the prior table's sha256 does not match its manifest: the "
+                          "table changed after the manifest was written")
+        for k in ("command", "commit"):
+            if not (isinstance(man.get(k), str) and man[k].strip()):
+                issues.append(f"the prior manifest lacks {k!r}")
+        folds = man.get("folds")
+        bounds = set()
+        if isinstance(folds, dict) and folds:
+            for name, f in folds.items():
+                ft = f.get("fitted_through") if isinstance(f, dict) else None
+                if not isinstance(ft, int) or isinstance(ft, bool):
+                    issues.append(f"prior manifest fold {name!r} has no integer "
+                                  f"fitted_through")
+                    continue
+                bounds.add(ft)
+                lo = f.get("fitted_through_min")
+                if isinstance(lo, int) and not isinstance(lo, bool):
+                    bounds.add(lo)
+        else:
+            issues.append("the prior manifest lists no folds")
+        if bounds:
+            off = pt["fitted_through"].dropna()
+            off = int((~off.astype(np.int64).isin(sorted(bounds))).sum())
+            if off:
+                issues.append(f"{off:,} prior rows have a fitted_through that is no "
+                              f"fold boundary in the manifest")
+        numbers["prior_manifest"] = {k: man.get(k) for k in ("command", "commit", "dirty")}
+    dup = pt[pt["match_id"].duplicated(keep=False)]
+    dup_need = sorted(set(dup["match_id"]) & need)
+    if dup_need:
+        issues.append(f"{len(dup_need):,} validation or training matches have more than "
+                      f"one prior row (e.g. {dup_need[:2]})")
+    pt = pt.drop_duplicates("match_id")
+    have = dict(zip(pt["match_id"], pt["p"]))
+    lacking = [m for m in need if m not in have]
+    if lacking:
+        issues.append(f"prior missing for {len(lacking):,} validation or training "
+                      f"matches (e.g. {sorted(lacking)[:2]})")
+    rel = pt[pt["match_id"].isin(need)]
+    bad = int((~np.isfinite(rel["p"]) | (rel["p"] <= 0) | (rel["p"] >= 1)).sum())
+    if bad:
+        issues.append(f"{bad:,} prior p values of validation or training matches are "
+                      f"not strictly inside (0, 1)")
+    st = rel["match_id"].map(start_of)
+    ft = rel["fitted_through"]
+    inside = int(((ft >= st) | ft.isna()).sum())
+    if inside:
+        issues.append(f"{inside:,} prior rows were fitted through their own match's "
+                      f"start or later (in-sample, by the declared fitted_through, "
+                      f"which the gate cannot verify further)")
+    if not issues:
+        notes.append(f"prior table and manifest check out ({len(rel):,} matches covered, "
+                     f"one prior each, all inside (0, 1), fitted before each match)")
+    return have, issues, notes, numbers
+
+
+def _refit(cand, learn: _Learning | None, learn_err: str | None, pool: "_Pool",
+           val: pd.DataFrame, keys, file_p, all_ids, rng):
+    """Rule 3 on the learner: the gate calls fit(declared training matches,
+    true labels) on disguised inputs, predicts all of validation through the
+    chunked re-run, and requires the prediction file back. Returns the
+    requirement and the refit's validation predictions (None if none)."""
+    if cand.fit is None:
+        return Requirement("refit", "3", "FAIL", "no fit(inputs, labels) callable: the "
+                           "gate cannot refit the learner"), None
+    if learn is None:
+        return Requirement("refit", "3", "FAIL", f"the gate cannot build the training "
+                           f"inputs: {learn_err}"), None
+    d = _Disguise.make(all_ids, rng)
+    _release()
+    _mem("refit: gate holding, before the inputs are built")
+    try:
+        x = learn.inputs(d)
+        _mem("refit: disguised training inputs built")
+        model = _call_fit(cand.fit, x, d.frame(learn.lab_tr))
+        del x
+        _release()
+        _mem("refit: fitted")
+        p = _rerun_all(model, pool, val, keys, d)
+    except CandidateError as e:
+        return Requirement("refit", "3", "FAIL", f"refit could not be run: {e}"), None
+    err = _max_abs(p, file_p)
+    n = learn.lab_tr["match_id"].nunique()
+    why = ""
+    if err > TOLERANCE:
+        why = (": a small mismatch, typical of a learner that is not deterministic "
+               "under the re-run (training-row order, thread count, an unseeded random "
+               "draw, summation order). Make fit deterministic and independent of the "
+               "match-id values and the row order; gate.training_inputs and "
+               "gate.disguise reproduce exactly what the gate hands fit"
+               if err <= REFIT_SMALL_ERROR else
+               ": the file does not come from this learner trained on these matches "
+               "(a lookup by match id or calendar time, a component fitted outside "
+               "the declared training matches, or training ids that are not the "
+               "ones the model saw)")
+    return _req("refit", "3", err <= TOLERANCE,
+                f"fit on the {n:,} declared training matches (true labels, disguised "
+                f"inputs), then predict on all validation, reproduces the file to "
+                f"{err:.1e} (tolerance {TOLERANCE:g})" + why,
+                max_error=err, n_train=n), p
+
+
+def _half_refit(cand, learn: "_Learning | None", learn_err, pool: "_Pool",
+                val: pd.DataFrame, st_by, keys, file_p, refit_err, all_ids,
+                seed) -> Requirement:
+    """Rule 3, half_refit: fit on a seeded random half of the declared training
+    matches (disguised) must move the predictions on sampled validation
+    matches. A learner that returns the same model whatever it is handed
+    (frozen: fitted elsewhere, e.g. on validation, and baked in) does not."""
+    if cand.fit is None:
+        return Requirement("half_refit", "3", "FAIL", "no fit(inputs, labels) callable")
+    if learn is None:
+        return Requirement("half_refit", "3", "FAIL", f"the gate cannot build the training "
+                           f"inputs: {learn_err}")
+    mids = np.sort(pd.unique(bl._obj(learn.lab_tr["match_id"])).astype(object))
+    if len(mids) < 2:
+        return Requirement("half_refit", "3", "FAIL", "fewer than two training matches: "
+                           "no half to refit on")
+    rng = np.random.default_rng([seed, 13])
+    half = set(mids[rng.choice(len(mids), len(mids) // 2, replace=False)])
+    check = _sample(list(st_by), HALF_CHECK_MATCHES, rng)
+    rows = np.sort(np.concatenate([st_by[m] for m in check]))
+    # A learner the refit found merely non-deterministic (a miss up to
+    # REFIT_SMALL_ERROR) moves by that much on its own: such moves do not count.
+    # A larger miss is the refit's to report; the threshold stays 1e-9 then.
+    tol = TOLERANCE
+    if refit_err is not None and np.isfinite(refit_err) and refit_err <= REFIT_SMALL_ERROR:
+        tol = max(TOLERANCE, 2 * float(refit_err))
+    d = _Disguise.make(all_ids, np.random.default_rng([seed, 17]))
+    try:
+        sub = _subset_learning(learn, half)
+        model = _call_fit(cand.fit, sub.inputs(d), d.frame(sub.lab_tr))
+        del sub
+        _release()
+        p = _rerun_all(model, pool, val.iloc[rows], keys, d)
+    except CandidateError as e:
+        return Requirement("half_refit", "3", "FAIL", f"the half refit could not be run: {e}")
+    delta = np.abs(p - file_p[rows])
+    moved = float(np.mean(~(delta <= tol)))         # NaN counts as moved
+    ok = moved >= HALF_MIN_MOVED
+    return _req(
+        "half_refit", "3", ok,
+        f"fit on a random half ({len(half):,} of {len(mids):,}) of the declared training "
+        f"matches (disguised), predicted on {len(check):,} validation matches "
+        f"({len(rows):,} states): {moved:.1%} of the states moved by more than {tol:.1e} "
+        f"(needs at least {HALF_MIN_MOVED:.0%})"
+        + ("" if ok else ". fit returns the same model whatever it is handed: its "
+           "fitted part does not come from the declared training matches (a frozen "
+           "model, e.g. one fitted on validation)"),
+        moved_share=moved, threshold=tol, half_train=len(half), checked_states=len(rows),
+        max_change=float(np.nanmax(delta)) if len(delta) else 0.0)
+
+
+def _shuffled(cand, learn: _Learning | None, pool: "_Pool", val: pd.DataFrame, keys,
+              y_true, blue, base_c, rows, all_ids, seed, p_true) -> Requirement:
+    """Rule 5, reported only (status INFO): the learner refitted on training
+    outcomes permuted within day, and on their complement. See the rule 5
+    comment at the top of this module for why it no longer decides."""
+    if cand.fit is None or learn is None:
+        return Requirement("shuffled", "5", "INFO", "not run: no learner to refit "
+                           "(see refit); reported only, never deciding")
+    d = _Disguise.make(all_ids, np.random.default_rng([seed, 5]))
+    mids = pd.unique(bl._obj(learn.lab_tr["match_id"]))
+    n_all = len(mids)
+    if n_all > SHUFFLE_MAX_TRAIN:
+        pick = np.random.default_rng([seed, 7]).choice(n_all, SHUFFLE_MAX_TRAIN,
+                                                       replace=False)
+        learn = _subset_learning(learn, set(mids[np.sort(pick)]))
+        p_true = None
+    try:
+        if p_true is None:        # subsampled, or the refit failed: disguised as documented
+            p_true = _rerun_all(_call_fit(cand.fit, learn.inputs(d),
+                                          d.frame(learn.lab_tr)), pool, val, keys, d)
+        draws = shuffle_draws(cand.fit, learn, pool, val, keys, y_true, blue, base_c,
+                              rows, all_ids, seed, pairs=SHUFFLE_PAIRS, disguise=d)
+    except CandidateError as e:
+        return Requirement("shuffled", "5", "INFO", f"not run: refit failed ({e}); "
+                           f"reported only, never deciding")
+    c_true = np.where(blue, p_true, 1 - p_true) if blue is not None else p_true
+    g_true = float((log_loss_rows(base_c[rows], y_true[rows])
+                    - log_loss_rows(c_true[rows], y_true[rows])).mean())
+    n_used = learn.lab_tr["match_id"].nunique()
+    detail = (f"reported only, never deciding. Learner refitted on "
+              f"{n_used:,} of {n_all:,} training matches with true outcomes, with "
+              f"outcomes permuted within day, and with their complement; log-loss gain over the "
+              f"applicable baseline on the primary states: true-label refit "
+              f"{g_true:+.4f}; shuffled refits "
+              + ", ".join(f"{x['gain_vs_baseline']:+.4f}" for x in draws)
+              + "; gain over a constant: "
+              + ", ".join(f"{x['gain_vs_constant']:+.4f}" for x in draws)
+              + "; AUC " + ", ".join(f"{x['auc']:.3f}" for x in draws))
+    return Requirement("shuffled", "5", "INFO", detail,
+                       {"draws": draws, "true_gain_vs_baseline": g_true,
+                        "train_matches": n_used, "train_matches_declared": n_all})
+
+
+def _subset_learning(learn: _Learning, mids: set) -> _Learning:
+    x = learn.x_tr
+
+    def cut(df):
+        return df[_member(df["match_id"], mids)].reset_index(drop=True) if len(df) else df
+    keep = _isin(learn.lab_tr["match_id"], mids)
+    return _Learning(Inputs(cut(x.rounds), cut(x.events), cut(x.matches), cut(x.states)),
+                     learn.lab_tr[keep].reset_index(drop=True), learn.day_tr[keep], learn.was)
+
+
+def shuffle_draws(fit, learn: _Learning, pool: "_Pool", val: pd.DataFrame, keys, y_true,
+                  blue, base_c, rows, all_ids, seed, *, pairs: int,
+                  disguise: "_Disguise | None" = None) -> list[dict]:
+    """Refit `fit` on within-day permutations of the training labels and on
+    their complements; per refit, on true validation outcomes, the log-loss
+    gain over the baseline `base_c` and over a constant (the refit's own
+    training base rate) on `rows`, and the AUC there. Raises CandidateError
+    if a refit fails."""
+    d = disguise or _Disguise.make(all_ids, np.random.default_rng([seed, 5]))
+    x_tr = learn.inputs(d)
+    y_tr = learn.lab_tr["y"].to_numpy()
+    yv = y_true[rows]
+    draws = []
+    for k in range(pairs):
+        rng = np.random.default_rng([seed, k])
+        perm = _permute_within_day(y_tr, learn.day_tr, rng)
+        for half, yy in (("permuted", perm), ("complement", 1 - perm)):
+            model = _call_fit(fit, x_tr, d.frame(learn.lab_tr.assign(y=yy.astype(np.int8))))
+            p = _rerun_all(model, pool, val, keys, d)
+            c = np.where(blue, p, 1 - p) if blue is not None else p
+            const = float(np.mean(yy))
+            cc = (np.where(blue, const, 1 - const) if blue is not None
+                  else np.full(len(p), const))
+            draws.append({"pair": k, "half": half,
+                          "gain_vs_baseline": float((log_loss_rows(base_c[rows], yv)
+                                                     - log_loss_rows(c[rows], yv)).mean()),
+                          "gain_vs_constant": float((log_loss_rows(cc[rows], yv)
+                                                     - log_loss_rows(c[rows], yv)).mean()),
+                          "auc": _auc(yv, c[rows]), "p_sd": float(np.std(c[rows]))})
+    return draws
+
+
+def _gate_refit_predictions(cand, learn: _Learning, pool: "_Pool", prep: "_Prepared",
+                            keys) -> pd.DataFrame:
+    """Known-answer candidates only: the prediction file is the gate's own
+    undisguised fit of the learner, predicted on validation and dev-test, and
+    that fitted model becomes `predict`."""
+    model = _call_fit(cand.fit, learn.inputs(), learn.lab_tr)
+    cand.predict = model
+    _release()
+    _mem("gate-refit predictions: fitted")
+    parts = []
+    for sp in ("val", "test"):
+        st = prep.states[sp]
+        if len(st):
+            p = _rerun_all(model, pool, st, keys, _Disguise.identity())
+            parts.append(pd.DataFrame({k: st[k].array if k == "match_id" else st[k].to_numpy()
+                                       for k in keys}).assign(p=p))
+    return pd.concat(parts, ignore_index=True)
 
 
 def judge(cand: Candidate, data: DevData, *, check_seed: int = 0,
           boot: int = SE_DRAWS, report_draws: int = REPORT_DRAWS,
-          prepared: _Prepared | None = None) -> Result:
-    """Every requirement, decided by the gate from its own data."""
+          prepared: _Prepared | None = None, digest: str | None = None) -> Result:
+    """Every requirement, decided by the gate from its own data.
+
+    On development data (from load_development) this consumes the run's
+    token: one token, one judgement. The verdict line is written to the
+    ledger here, before judge returns (an ERROR line if it raises), and
+    `Result.ledger` holds the attempt information. Development data is
+    consumed: without `prepared`, its raw frames are let go of as soon as
+    the gate's own tables are built. Synthetic data needs no token, writes
+    nothing and is left as it was."""
+    if cand.kind not in KINDS:
+        raise ValueError(f"candidate kind must be one of {KINDS}, not {cand.kind!r}")
+    token = _claim(data)
+    t0 = time.time()
+    _mem("start")
+    box = [data]
+    del data                                  # let the raw frames go after prepare
+    if token is None and prepared is not None and _looks_real(prepared.index):
+        raise GateRefused("these prepared tables look like development data: judge "
+                          "them with the run's own data and token, through "
+                          "tools/inmatch_gate.py")
+    if token is None:
+        return _judge(cand, box, check_seed=check_seed, boot=boot,
+                      report_draws=report_draws, prepared=prepared, smoke=True,
+                      consume=False)
+    try:
+        res = _judge(cand, box, check_seed=check_seed, boot=boot,
+                     report_draws=report_draws, prepared=prepared,
+                     smoke=token.kind == SMOKE, consume=True)
+    except BaseException as e:                # noqa: BLE001 -- ledger first
+        err = f"{type(e).__name__}: {e}"
+        finish_run(token, ledger_entry(token.kind, cand.name, digest, "ERROR", error=err,
+                                       model_kind=cand.kind, resources=_resources(t0),
+                                       modules=_modules_now(cand)))
+        raise
+    res.ledger = finish_run(token, ledger_entry(token.kind, cand.name, digest, res.verdict,
+                                                result=res, model_kind=cand.kind,
+                                                resources=_resources(t0),
+                                                modules=_modules_now(cand)))
+    return res
+
+
+def _ordered(reqs: dict) -> list:
+    return [reqs[n] for n, _ in ALL_REQUIREMENTS if n in reqs]
+
+
+def _judge(cand: Candidate, box: list, *, check_seed, boot, report_draws, prepared,
+           smoke: bool, consume: bool) -> Result:
     kind = cand.kind
-    if kind not in KINDS:
-        raise ValueError(f"candidate kind must be one of {KINDS}, not {kind!r}")
-    if getattr(data, "origin", "synthetic") != "synthetic":
-        _require_token(getattr(data, "token", None))
-    prep = prepared or prepare(kind, data)
     keys = KEYS[kind]
-    reqs: list[Requirement] = []
     rng = np.random.default_rng(check_seed)
+    reqs: dict[str, Requirement] = {}
+
+    def stop(why):
+        for n, r in ALL_REQUIREMENTS:
+            reqs.setdefault(n, Requirement(n, r, "NOT RUN", why))
+        return Result(kind, cand.name, _ordered(reqs), {}, [], check_seed)
+
+    # --- refused in this epoch: anything fitted on validation ----------------
+    if cand.validation_fitted:
+        names = [c.get("name") if isinstance(c, dict) else c for c in cand.validation_fitted]
+        reqs["declared"] = _req(
+            "declared", "6", False,
+            f"declares components fitted on validation ({names}): refused in this "
+            f"epoch; fit everything inside the training slice (train_match_ids). The "
+            f"gate then refits it and holds it to the file. An in-sample validation "
+            f"stage declared out of fold passed every other rule in review")
+        return stop("validation-fitted components are refused")
+
+    owned = prepared is None
+    prep = _prepare(kind, box.pop(), consume=consume) if owned else prepared
+    _mem("prepared")
     val, test = prep.states["val"], prep.states["test"]
     all_ids = bl._obj(prep.index["match_id"])
-
-    # --- the predictions file (the contract) -----------------------------
-    try:
-        preds, ignored = read_predictions(cand.predictions, kind)
-    except (CandidateError, OSError, ValueError) as e:
-        return Result(kind, cand.name, [_req("predictions", "contract", False,
-                                             f"unreadable: {e}")]
-                      + _not_run(ALL_REQUIREMENTS[1:], "predictions unreadable"),
-                      {}, [], check_seed)
-    problems = []
-    dup = int(preds.duplicated(keys).sum())
-    if dup:
-        problems.append(f"{dup:,} duplicate states")
-    bad_p = int((~np.isfinite(preds["p"]) | (preds["p"] < 0) | (preds["p"] > 1)).sum())
-    if bad_p:
-        problems.append(f"{bad_p:,} p values not in [0, 1]")
-    foreign = int((~_isin(preds["match_id"], all_ids)).sum())
-    if foreign:
-        problems.append(f"{foreign:,} rows for matches that are not development "
-                        f"matches; predictions are accepted for development "
-                        f"matches only")
-    preds = preds.drop_duplicates(keys)
-    p_val = _align(val, preds, keys)
-    p_test = _align(test, preds, keys) if len(test) else np.zeros(0)
-    miss = int(np.isnan(p_val).sum())
-    if miss:
-        problems.append(f"{miss:,} of {len(val):,} validation states have no "
-                        f"prediction")
-    if not len(val):
-        problems.append("no validation states")
-    reqs.append(_req("predictions", "contract", not problems,
-                     "; ".join(problems) or
-                     f"{len(val):,} validation states covered"
-                     + (f"; ignored candidate columns {ignored}" if ignored else ""),
-                     n_val_states=len(val), ignored_columns=ignored))
-    if problems:
-        return Result(kind, cand.name, reqs + _not_run(ALL_REQUIREMENTS[1:],
-                                                       "predictions failed the contract"),
-                      {}, [], check_seed, ignored)
-
-    # Gate-owned labels and views. Built before any candidate code runs.
-    y_val = val["y"].to_numpy(np.float64)
-    t_val = val["started_at"].to_numpy(np.int64)
-    b_val = prep.base["val"]
-    if kind == "match":
-        blue = val["blue_view"].to_numpy(bool)
-        c_val = np.where(blue, p_val, 1 - p_val)      # the perspective team's p
-        primary_rows = np.abs(val["diff"].to_numpy()) <= CLOSE_MAX_DIFF
-        opening = val["round_no"].to_numpy() == 0
-        band_rows = primary_rows
-    else:
-        blue = None
-        c_val = p_val
-        primary_rows = np.ones(len(val), bool)
-        opening = (val["round_no"].to_numpy() == 0) & (val["t_ms"].to_numpy() == 0)
-        band_rows = val["t_ms"].to_numpy() == 0
+    reqs["surrender"] = _removed_note(kind, prep.removed)
 
     # --- rule 6a: training matches, checked against the gate's own index ---
     bounds = dsplit.boundaries()
-    train_ids = _ids(cand.train_match_ids)
     issues = []
+    if isinstance(cand.train_match_ids, str) and cand.train_match_ids == ALL_TRAIN:
+        ix = prep.index
+        ok_tr = ix["split"].astype(str).to_numpy() == "train"
+        if "eligible" in ix:
+            ok_tr &= ix["eligible"].astype(bool).to_numpy()
+        train_ids = sorted(bl._obj(ix.loc[ok_tr, "match_id"])) if smoke else []
+        if not smoke:
+            issues.append(f"train_match_ids={ALL_TRAIN!r} is for known-answer smoke runs "
+                          f"only")
+    else:
+        train_ids = _ids(cand.train_match_ids)
     if cand.train_end is None or int(cand.train_end) > bounds.train_end:
         issues.append(f"recorded train end {cand.train_end} is not at or before "
                       f"TRAIN_END {bounds.train_end}")
     if not train_ids:
         issues.append("no training match ids recorded")
     start_of = dict(zip(all_ids, prep.index["started_at"].to_numpy(np.int64)))
+    elig_of = (dict(zip(all_ids, prep.index["eligible"].astype(bool).to_numpy()))
+               if "eligible" in prep.index else {})
     unknown = [m for m in train_ids if m not in start_of]
     late = [m for m in train_ids if m in start_of and start_of[m] >= bounds.train_end]
+    inel = [m for m in train_ids if m in start_of and not elig_of.get(m, True)]
     if unknown:
         issues.append(f"{len(unknown):,} training ids are not development matches "
                       f"(e.g. {unknown[:2]})")
     if late:
         issues.append(f"{len(late):,} training matches start at or after TRAIN_END "
                       f"by the gate's own match index (e.g. {late[:2]})")
+    if inel:
+        issues.append(f"{len(inel):,} training ids are ineligible development matches "
+                      f"the gate does not hand to fit (e.g. {inel[:2]})")
     last = max((start_of[m] for m in train_ids if m in start_of), default=None)
-    reqs.append(_req("slice", "6", not issues, "; ".join(issues) or
-                     f"{len(train_ids):,} training matches, the last starting "
-                     f"{last} by the gate's match index, all before TRAIN_END "
-                     f"{bounds.train_end}; the refit trains on exactly these",
-                     n_train_ids=len(train_ids), last_train_start=last))
+    reqs["slice"] = _req("slice", "6", not issues, "; ".join(issues) or
+                         f"{len(train_ids):,} training matches, the last starting "
+                         f"{last} by the gate's match index, all eligible and before "
+                         f"TRAIN_END {bounds.train_end}; the refit trains on exactly "
+                         f"these", n_train_ids=len(train_ids), last_train_start=last)
 
-    # --- rule 6b: what was fitted on validation, and the prior -----------
-    issues, notes = [], []
-    for comp in cand.validation_fitted or []:
-        scheme = (comp or {}).get("scheme") if isinstance(comp, dict) else None
-        name = (comp or {}).get("name") if isinstance(comp, dict) else comp
-        if scheme not in OOF_SCHEMES:
-            issues.append(f"component {name!r} fitted on validation with scheme "
-                          f"{scheme!r}; it must be scored out of fold ({OOF_SCHEMES})")
-        else:
-            notes.append(f"{name!r} declared {scheme} out of fold (the scheme itself "
-                         f"is not verifiable; the refit must still reproduce the file)")
+    # --- the declared prior (read before any candidate code runs) ----------
     matches = prep.matches.copy()
-    r0_p = p_val[opening]
+    prior_issues, prior_notes, prior_numbers = [], [], {}
+    have = None
+    val_mids = set(bl._obj(val["match_id"]))
     if cand.prior is not None:
         if kind != "match":
-            issues.append("a prior can be declared for match models only")
+            prior_issues.append("a prior can be declared for match models only")
         else:
-            try:
-                pt = _read_table(cand.prior.get("table"))
-                if not {"match_id", "p", "fitted_through"} <= set(pt.columns):
-                    raise CandidateError("prior table needs match_id, p, fitted_through")
-                pt = pd.DataFrame({"match_id": pt["match_id"].astype(str).to_numpy(dtype=object),
-                                   "p": pd.to_numeric(pt["p"], errors="coerce"),
-                                   "fitted_through": pd.to_numeric(pt["fitted_through"],
-                                                                   errors="coerce")})
-            except (CandidateError, OSError, ValueError, AttributeError) as e:
-                pt = None
-                issues.append(f"prior table unreadable: {e}")
-            if pt is not None:
-                if cand.prior.get("scheme") != PRIOR_SCHEME:
-                    issues.append(f"prior scheme {cand.prior.get('scheme')!r}: a prior "
-                                  f"must be {PRIOR_SCHEME} out of fold")
-                pt = pt.drop_duplicates("match_id")
-                have = dict(zip(pt["match_id"], pt["p"]))
-                need = set(bl._obj(val["match_id"])) | set(train_ids)
-                lacking = [m for m in need if m not in have]
-                if lacking:
-                    issues.append(f"prior missing for {len(lacking):,} validation or "
-                                  f"training matches")
-                st = pt["match_id"].map(start_of)
-                ft = pt["fitted_through"]
-                inside = int(((ft >= st) | ft.isna()).sum())
-                if inside:
-                    issues.append(f"{inside:,} prior rows were fitted through their "
-                                  f"own match's start or later (in-sample, by the "
-                                  f"declared fitted_through, which the gate cannot "
-                                  f"verify further)")
-                bad = int((~np.isfinite(pt["p"]) | (pt["p"] <= 0) | (pt["p"] >= 1)).sum())
-                if bad:
-                    issues.append(f"{bad:,} prior p values not in (0, 1)")
-                matches["prior_blue"] = matches["match_id"].map(have).to_numpy(np.float64)
-                v0 = val[opening]
-                want = v0["match_id"].map(have).to_numpy(np.float64)
-                err = np.nanmax(np.abs(r0_p - want)) if len(want) else 0.0
-                if not np.isfinite(err) or err > TOLERANCE:
-                    issues.append(f"the prediction before round 0 differs from the "
-                                  f"declared prior by up to {err:.2e}")
-                else:
-                    notes.append(f"prediction at 0-0 equals the declared prior "
-                                 f"(max error {err:.1e})")
-    pool = _Pool(prep, matches)
-    file_p = p_val
+            have, prior_issues, prior_notes, prior_numbers = _check_prior(
+                cand.prior, val_mids | set(train_ids), start_of)
+            if have is not None:
+                matches["prior_blue"] = (pd.Series(bl._obj(matches["match_id"]))
+                                         .map(have).to_numpy(np.float64))
+    prior_base = prior_one = prior_coef = None
+    if have is not None:
+        prior_base, prior_one, prior_coef = _prior_baseline(prep, have)
 
-    # The opening (0-0) state of every validation match, re-run disguised.
+    # --- the gate's training inputs; then let go of what is no longer needed
+    try:
+        learn, learn_err = _learning(prep, matches, kind, keys, train_ids), None
+    except CandidateError as e:
+        learn, learn_err = None, str(e)
+    if owned:
+        # The training rows of rounds and events stay: learn holds views of
+        # them. The training state table goes (learn has its keys).
+        prep.states["train"] = prep.states["train"].iloc[:0]
+    pool = _Pool(prep, matches)
+    _release()
+    _mem("training inputs built")
+
+    # --- the predictions file (the contract) -----------------------------
+    try:
+        if isinstance(cand.predictions, str) and cand.predictions == GATE_REFIT:
+            if not smoke:
+                raise CandidateError(f"predictions={GATE_REFIT!r} is for known-answer "
+                                     f"smoke runs only")
+            if learn is None or cand.fit is None:
+                raise CandidateError(f"cannot build {GATE_REFIT!r} predictions: "
+                                     f"{learn_err or 'no fit'}")
+            preds, ignored = _gate_refit_predictions(cand, learn, pool, prep, keys), []
+        else:
+            preds, ignored = read_predictions(cand.predictions, kind)
+    except (CandidateError, OSError, ValueError) as e:
+        reqs["predictions"] = _req("predictions", "contract", False, f"unreadable: {e}")
+        return stop("predictions unreadable")
+    problems = []
+    pc = _id_codes(preds["match_id"], prep.cats)
+    key = _pack([pc] + [preds[k].to_numpy(np.int64) for k in keys[1:]])
+    if key is None:
+        kf = pd.DataFrame({"_c": pc, **{k: preds[k].to_numpy(np.int64) for k in keys[1:]}})
+        first = ~kf.duplicated().to_numpy()
+        del kf
+    else:
+        first = _first_of_each(key)
+    del key
+    dup = int((~first).sum())
+    if dup:
+        problems.append(f"{dup:,} duplicate states")
+    bad_p = int((~np.isfinite(preds["p"]) | (preds["p"] < 0) | (preds["p"] > 1)).sum())
+    if bad_p:
+        problems.append(f"{bad_p:,} p values not in [0, 1]")
+    foreign = int(((pc < 0) | (pc >= len(prep.cats))).sum())
+    if foreign:
+        problems.append(f"{foreign:,} rows for matches that are not development "
+                        f"matches; predictions are accepted for development "
+                        f"matches only")
+    preds = preds[first] if dup else preds
+    del pc, first
+    p_val = _align(val, preds, keys)
+    p_test = _align(test, preds, keys) if len(test) else np.zeros(0)
+    del preds
+    miss = int(np.isnan(p_val).sum())
+    if miss:
+        problems.append(f"{miss:,} of {len(val):,} validation states have no "
+                        f"prediction")
+    if not len(val):
+        problems.append("no validation states")
+    reqs["predictions"] = _req("predictions", "contract", not problems,
+                               "; ".join(problems) or
+                               f"{len(val):,} validation states covered"
+                               + (f"; ignored candidate columns {ignored}" if ignored else ""),
+                               n_val_states=len(val), ignored_columns=ignored)
+    if problems:
+        return stop("predictions failed the contract")
+
+    # Gate-owned labels and views. Built before any candidate code runs.
+    y_val = val["y"].to_numpy(np.float64)
+    t_val = val["started_at"].to_numpy(np.int64)
+    b_val = prep.base["val"]                       # B1, or table + R1
+    if kind == "match":
+        blue = val["blue_view"].to_numpy(bool)
+        c_val = np.where(blue, p_val, 1 - p_val)      # the perspective team's p
+        primary_rows = np.abs(val["diff"].to_numpy()) <= CLOSE_MAX_DIFF
+        opening = val["round_no"].to_numpy() == 0
+    else:
+        blue = None
+        c_val = p_val
+        primary_rows = np.ones(len(val), bool)
+        opening = (val["round_no"].to_numpy() == 0) & (val["t_ms"].to_numpy() == 0)
+    b_prim = prior_base["val"] if prior_base is not None else b_val
+
+    # --- rule 6b: the prior, and the opening (0-0) state -------------------
+    issues, notes = list(prior_issues), list(prior_notes)
+    r0_p = p_val[opening]
+    if have is not None:
+        v0 = val[opening]
+        want = pd.Series(bl._obj(v0["match_id"])).map(have).to_numpy(np.float64)
+        err = float(np.nanmax(np.abs(r0_p - want))) if len(want) else 0.0
+        if not np.isfinite(err) or err > TOLERANCE:
+            issues.append(f"the prediction before round 0 differs from the declared "
+                          f"prior by up to {err:.2e}")
+        else:
+            notes.append(f"prediction at 0-0 equals the declared prior (max error "
+                         f"{err:.1e})")
     # Before round 0 the inputs hold only the map, the side attacking first,
     # the round-0 buy (economy after the buy phase), the declared prior, and
     # the match's id and start time. The id and the calendar must not matter.
-    st0 = val[opening][keys]
+    st0 = _key_dtypes(val[opening], keys)
     mids0 = list(pd.unique(bl._obj(st0["match_id"])))
-    x0 = _truncate(pool.plain(mids0, st0), 0, 0 if kind == "round" else None)
+    x0 = pool.plain(mids0, st0, last_round=0)
+    x0 = _truncate(x0, 0, 0 if kind == "round" else None)
     d_both = _Disguise.make(all_ids, rng)
     weeks = -d_both.shift // (7 * DAY)
 
@@ -1261,20 +2441,26 @@ def judge(cand: Candidate, data: DevData, *, check_seed: int = 0,
     def how(e, msg):
         return f"by up to {e:.2e}" if np.isfinite(e) else f"so far that predict failed{msg}"
     e_both, m_both = moved(d_both)
-    e_none, m_none = (moved(_Disguise({m: m for m in all_ids}, 0)) if e_both > TOLERANCE
-                      else (0.0, ""))
+    e_none, m_none = (moved(_Disguise.identity()) if e_both > TOLERANCE else (0.0, ""))
     if e_none > TOLERANCE:
         issues.append(f"the opening (0-0) prediction is not reproduced even on the "
                       f"undisguised input cut before round 0: it moved "
                       f"{how(e_none, m_none)} (see no_future)")
     elif e_both > TOLERANCE:
         e_id, m_id = moved(_Disguise(d_both.ids, 0))
-        e_time, m_time = moved(_Disguise({m: m for m in all_ids}, d_both.shift))
+        e_time, m_time = moved(_Disguise(None, d_both.shift))
         if e_id > TOLERANCE:
-            issues.append(f"the opening (0-0) prediction is keyed by match id: renaming "
-                          f"the match moved it {how(e_id, m_id)}. A per-match opening "
-                          f"is a pre-match prior; declare it (a time-forward prior "
-                          f"table, handed to the model as matches.prior_blue)")
+            issues.append(
+                f"a prior is declared, but the opening (0-0) prediction moved "
+                f"{how(e_id, m_id)} when the match was renamed: the model must "
+                f"read the prior from matches.prior_blue, which the gate "
+                f"carries through every disguise, not join its own copy (or "
+                f"anything else) by match id" if have is not None else
+                f"the opening (0-0) prediction is keyed by match id: renaming "
+                f"the match moved it {how(e_id, m_id)}. A per-match opening "
+                f"is a pre-match prior; declare it (a time-forward prior "
+                f"table with its manifest, handed to the model as "
+                f"matches.prior_blue)")
         if e_time > TOLERANCE:
             issues.append(f"the opening (0-0) prediction depends on the calendar: "
                           f"shifting started_at by {weeks} weeks moved it "
@@ -1290,46 +2476,54 @@ def judge(cand: Candidate, data: DevData, *, check_seed: int = 0,
         notes.append(f"the opening prediction of all {len(mids0):,} validation matches "
                      f"is unchanged with fresh match ids and start times shifted "
                      f"{weeks} weeks")
-    reqs.append(_req("declared", "6", not issues, "; ".join(issues + notes)))
+    x0 = None                                # noqa: F841 -- let it go
+    reqs["declared"] = _req("declared", "6", not issues, "; ".join(issues + notes),
+                            **prior_numbers)
+    _mem("predictions read, opening checked")
 
     # --- rule 3: consistency on every validation match --------------------
     d_c = _Disguise.make(all_ids, rng)
     try:
-        worst_c, err_c = _max_abs(_rerun_all(cand.predict, pool, val, keys, d_c), file_p), None
+        worst_c, err_c = _max_abs(_rerun_all(cand.predict, pool, val, keys, d_c),
+                                  p_val), None
     except CandidateError as e:
         worst_c, err_c = float("inf"), str(e)
 
+    _mem("consistency")
+
     # --- rules 3 and 4: cut and swapped inputs, on a sample ---------------
+    # Every call gets fresh match ids (the same time shift): a predict that
+    # caches anything by match id cannot carry the uncut match into a cut.
     val_ids = list(pd.unique(bl._obj(val["match_id"])))
     sample = _sample(val_ids, CHECK_MATCHES[kind], rng)
-    st_by = val.groupby(bl._obj(val["match_id"])).indices
-    ref_file = dict(zip(map(tuple, val[keys].itertuples(index=False, name=None)), file_p))
-    d_f = _Disguise.make(all_ids, rng)
+    st_by = _rows_by_match(val)
+    shift = _Disguise.make([], rng).shift
+
+    def fresh(mid):
+        return _Disguise.make([mid], rng, shift=shift)
     worst_f, worst_a, worst_pf = 0.0, 0.0, 0.0
     where_f = None
     err_f = err_a = None
     n_cuts = 0
     for mid in sample:
-        st = val.iloc[st_by[mid]][keys].sort_values(keys)
+        rows = st_by[mid]
+        st = _key_dtypes(val.iloc[rows], keys)
         try:
             full = pool.plain([mid], st)
-            p_full = _run(cand.predict, d_f.inputs(full), keys)
+            p_full = _run(cand.predict, fresh(mid).inputs(full), keys)
             # These runs use null-capable dtypes; tie them to the file too.
-            want = np.array([ref_file[tuple(k)] for k in st.itertuples(index=False, name=None)])
-            worst_pf = max(worst_pf, _max_abs(p_full, want))
-            ref = dict(zip(map(tuple, st.itertuples(index=False, name=None)), p_full))
+            worst_pf = max(worst_pf, _max_abs(p_full, p_val[rows]))
+            ref = dict(zip(st.itertuples(index=False, name=None), p_full))
             if kind == "match":
                 cuts = [(int(r), None) for r in sorted(st["round_no"].unique())]
             else:
-                rs = sorted(st["round_no"].unique())
-                pick = sorted(rng.choice(len(rs), size=min(CHECK_ROUNDS_B, len(rs)),
-                                         replace=False))
-                cuts = [(int(rs[i]), int(t)) for i in pick
-                        for t in st.loc[st["round_no"] == rs[i], "t_ms"]]
+                cuts = [(int(r), int(t)) for r, t in
+                        sorted(set(zip(st["round_no"], st["t_ms"])))]
             for r, t in cuts:
                 x = _truncate(full, r, t)
-                w = np.array([ref[k] for k in x.states[keys].itertuples(index=False, name=None)])
-                p = _run(cand.predict, d_f.inputs(x), keys)
+                w = np.array([ref[k] for k in x.states[keys].itertuples(index=False,
+                                                                         name=None)])
+                p = _run(cand.predict, fresh(mid).inputs(x), keys)
                 e = _max_abs(p, w)
                 n_cuts += 1
                 if e > worst_f:
@@ -1339,14 +2533,14 @@ def judge(cand: Candidate, data: DevData, *, check_seed: int = 0,
         if kind == "match":
             try:
                 full = pool.plain([mid], st)
-                p_full = _run(cand.predict, d_f.inputs(full), keys)
-                p_sw = _run(cand.predict, d_f.inputs(swap_teams(full)), keys)
+                p_full = _run(cand.predict, fresh(mid).inputs(full), keys)
+                p_sw = _run(cand.predict, fresh(mid).inputs(swap_teams(full)), keys)
                 worst_a = max(worst_a, _max_abs(p_sw, 1 - p_full))
             except CandidateError as e:
                 err_a = err_a or f"{mid}: {e}"
     n_val = len(val_ids)
     c_ok = err_c is None and worst_c <= TOLERANCE and worst_pf <= TOLERANCE
-    reqs.append(_req(
+    reqs["consistency"] = _req(
         "consistency", "3", c_ok,
         (f"could not re-run predict on validation: {err_c}" if err_c else
          f"predict re-run on all {n_val:,} validation matches, with fresh match ids "
@@ -1355,49 +2549,69 @@ def judge(cand: Candidate, data: DevData, *, check_seed: int = 0,
          f"{worst_pf:.1e} (tolerance {TOLERANCE:g})"
          + ("" if c_ok else "; a model that looks anything up by match id or by "
             "calendar time fails here")),
-        max_error=max(worst_c, worst_pf), matches=n_val))
-    cut_what = "start of every round" if kind == "match" else \
-        f"every state of {CHECK_ROUNDS_B} rounds per match"
-    reqs.append(_req(
+        max_error=max(worst_c, worst_pf), matches=n_val)
+    cut_what = ("start of every round" if kind == "match" else
+                "every state of every round")
+    reqs["no_future"] = _req(
         "no_future", "3", err_f is None and worst_f <= TOLERANCE,
         (f"the candidate cannot be re-run on truncated input: {err_f}" if err_f else
-         f"{n_cuts} truncations ({cut_what}, {len(sample)} matches, disguised): "
-         f"predictions at or before each cut moved by up to {worst_f:.2e}"
+         f"{n_cuts} truncations ({cut_what}, {len(sample)} matches, fresh ids per "
+         f"call): predictions at or before each cut moved by up to {worst_f:.2e}"
          + (f", worst at match {where_f[0]} round {where_f[1]}"
             + (f" t={where_f[2]} ms" if where_f[2] is not None else "")
             if worst_f > TOLERANCE else "") + f" (tolerance {TOLERANCE:g})"),
-        max_error=worst_f, truncations=n_cuts))
+        max_error=worst_f, truncations=n_cuts)
     if kind == "match":
-        reqs.append(_req(
+        reqs["antisymmetry"] = _req(
             "antisymmetry", "4", err_a is None and worst_a <= TOLERANCE,
             (f"could not run on team-swapped input: {err_a}" if err_a else
              f"max |p(swapped) - (1 - p)| {worst_a:.2e} over {len(sample)} matches "
-             f"(tolerance {TOLERANCE:g})"), max_error=worst_a))
+             f"(tolerance {TOLERANCE:g})"), max_error=worst_a)
     else:
-        reqs.append(Requirement("antisymmetry", "4", "PASS",
-                                "not required of round models"))
+        reqs["antisymmetry"] = Requirement("antisymmetry", "4", "PASS",
+                                           "not required of round models")
+
+    _mem("no_future, antisymmetry")
 
     # --- rules 3 and 5: the learner, refitted by the gate -----------------
-    learn = _learning(prep, matches, kind, keys, train_ids)
-    req, p_true = _refit(cand, learn, keys, file_p, all_ids, rng)
-    reqs.append(req)
-    reqs.append(_shuffled(cand, learn, kind, keys, y_val, blue, band_rows, all_ids,
-                          check_seed, p_true))
+    b_prim_c = b_prim                         # baselines are in the gate's perspective
+    reqs["refit"], p_true = _refit(cand, learn, learn_err, pool, val, keys, p_val,
+                                   all_ids, rng)
+    _mem("refit")
+    reqs["half_refit"] = _half_refit(cand, learn, learn_err, pool, val, st_by, keys, p_val,
+                                     reqs["refit"].numbers.get("max_error"), all_ids,
+                                     check_seed)
+    _mem("half refit")
+    reqs["shuffled"] = _shuffled(cand, learn, pool, val, keys, y_val, blue, b_prim_c,
+                                 primary_rows, all_ids, check_seed, p_true)
+    del learn, p_true
+    _mem("shuffled (reported)")
 
     # --- rule 7: opening AUC (fails) and pooled AUC (flags) ---------------
     a0 = _auc(y_val[opening], c_val[opening]) if opening.any() else float("nan")
-    reqs.append(_req("opening", "7", not (np.isfinite(a0) and a0 > OPENING_AUC_MAX),
-                     f"AUC at 0-0 {a0:.4f} (ceiling {OPENING_AUC_MAX}); above it the "
-                     f"prediction is a pre-match one and the pre-match leak ceiling "
-                     f"applies", auc_opening=a0))
-    reqs.append(sanity(kind, y_val, c_val))
+    if kind == "match":
+        reqs["opening"] = _req("opening", "7",
+                               not (np.isfinite(a0) and a0 > OPENING_AUC_MAX),
+                               f"AUC at 0-0 {a0:.4f} (ceiling {OPENING_AUC_MAX}); above it "
+                               f"the prediction is a pre-match one and the pre-match leak "
+                               f"ceiling applies", auc_opening=a0)
+    else:
+        reqs["opening"] = Requirement(
+            "opening", "7", "INFO",
+            f"reported only: AUC at the start of round 0 {a0:.4f} (the label there is "
+            f"the pistol round's winner, not a pre-match quantity, so the match "
+            f"model's ceiling {OPENING_AUC_MAX} does not apply)", {"auc_opening": a0})
+    reqs["sanity"] = sanity(kind, y_val, c_val)
 
     # --- rule 2: calibration ------------------------------------------------
-    reqs.append(calibration(y_val, c_val, b_val, bl._obj(val["match_id"]),
-                            seed=check_seed))
+    base_label = ("B1 + the declared prior (fitted weight)" if prior_base is not None
+                  else "B1" if kind == "match" else "table + R1")
+    reqs["calibration"] = calibration(y_val, c_val, b_prim, bl._obj(val["match_id"]),
+                                      seed=check_seed)
+    reqs["calibration"].detail += f"; baseline: {base_label}"
 
     # --- rule 1: the primary test ---------------------------------------------
-    d = log_loss_rows(b_val, y_val) - log_loss_rows(c_val, y_val)
+    d = log_loss_rows(b_prim, y_val) - log_loss_rows(c_val, y_val)
     # Floating-point noise is not a gain: a candidate that equals the
     # baseline up to rounding (1e-16) must show a gain of exactly zero, not
     # a "significant" 1e-17 over an SE of 1e-18.
@@ -1405,12 +2619,38 @@ def judge(cand: Candidate, data: DevData, *, check_seed: int = 0,
     ok, info = primary_decision(d[primary_rows], t_val[primary_rows], boot=boot)
     where = (f"close states (|score difference| <= {CLOSE_MAX_DIFF})"
              if kind == "match" else "all sampled states")
-    detail = (f"log-loss gain over the baseline on {where}: {info['gain']:+.5f} over "
+    base_name = ("B1 + the declared prior (a logistic on train)" if prior_base is not None
+                 else "the baseline")
+    detail = (f"log-loss gain over {base_name} on {where}: {info['gain']:+.5f} over "
               f"{info['n']:,} states; SE {info['se']:.5f} = larger of day "
               f"{info['se_day']:.5f} over {info['n_days']} days and 7-day block "
               f"{info['se_block']:.5f}; needs > {MIN_SE_MULTIPLE:g} SE"
               f" and >= {MIN_DAYS} days")
     numbers = dict(info)
+    if prior_base is not None:
+        # Also against B1 + the prior at weight 1; the rule must hold against both.
+        d_one = log_loss_rows(prior_one["val"], y_val) - log_loss_rows(c_val, y_val)
+        d_one = np.where(np.abs(d_one) < NUMERIC_NOISE, 0.0, d_one)
+        ok_one, info_one = primary_decision(d_one[primary_rows], t_val[primary_rows],
+                                            boot=boot)
+        ok = ok and ok_one
+        detail = detail.replace(
+            "B1 + the declared prior (a logistic on train)",
+            f"B1 + the declared prior, fitted weight (a logistic on train: B1 logit x "
+            f"{prior_coef['b1_logit_coef']:.3f}, prior logit x "
+            f"{prior_coef['prior_logit_coef']:.3f})", 1)
+        detail += (f"; over B1 + the prior at weight 1: {info_one['gain']:+.5f}, SE "
+                   f"{info_one['se']:.5f} (larger of day {info_one['se_day']:.5f} and "
+                   f"7-day block {info_one['se_block']:.5f}); the rule must hold "
+                   f"against both baselines"
+                   + ("" if ok_one else " and fails against weight 1"))
+        d1 = log_loss_rows(b_val, y_val) - log_loss_rows(c_val, y_val)
+        g1 = float(d1[primary_rows].mean())
+        detail += f". Reported, not deciding: gain over plain B1 {g1:+.5f}"
+        numbers.update(gain_over_b1=g1, prior_baseline=prior_coef,
+                       gain_vs_fitted_weight=info["gain"], se_vs_fitted_weight=info["se"],
+                       gain_vs_weight_one=info_one["gain"], se_vs_weight_one=info_one["se"],
+                       weight_one=info_one)
     if kind == "round":
         tb = val["t_bucket"].to_numpy()
         floors = {}
@@ -1430,17 +2670,42 @@ def judge(cand: Candidate, data: DevData, *, check_seed: int = 0,
             + (f"; NEGATIVE beyond {BUCKET_SE_FLOOR:g} SE in {bad}" if bad else
                f"; none below -{BUCKET_SE_FLOOR:g} SE"))
         numbers["buckets"] = floors
-    reqs.append(_req("primary", "1", ok, detail, **numbers))
+    reqs["primary"] = _req("primary", "1", ok, detail, **numbers)
 
-    baseline = {"name": "B1" if kind == "match" else "table + R1 at round start",
-                "val_log_loss": float(log_loss_rows(b_val, y_val).mean()),
-                "val_log_loss_primary": float(log_loss_rows(b_val[primary_rows],
+    baseline = {"name": ("B1 + declared prior" if prior_base is not None else
+                         "B1" if kind == "match" else "table + R1 at round start"),
+                "val_log_loss": float(log_loss_rows(b_prim, y_val).mean()),
+                "val_log_loss_primary": float(log_loss_rows(b_prim[primary_rows],
                                                             y_val[primary_rows]).mean()),
-                "val_auc": _auc(y_val, b_val), "val_ece": ece_equal_count(y_val, b_val),
+                "val_auc": _auc(y_val, b_prim), "val_ece": ece_equal_count(y_val, b_prim),
                 "candidate_val_log_loss_primary": float(log_loss_rows(
                     c_val[primary_rows], y_val[primary_rows]).mean())}
-    report = _report(prep, kind, c_val, p_test, report_draws)
-    return Result(kind, cand.name, reqs, baseline, report, check_seed, ignored)
+    if prior_base is not None:
+        baseline["b1_val_log_loss_primary"] = float(log_loss_rows(
+            b_val[primary_rows], y_val[primary_rows]).mean())
+    report = _report(prep, kind, c_val, p_test, report_draws,
+                     base=prior_base, base_label=base_label)
+    _mem("report")
+    return Result(kind, cand.name, _ordered(reqs), baseline, report, check_seed,
+                  ignored)
+
+
+def _removed_note(kind: str, removed: dict) -> Requirement:
+    """Reported, not deciding: the phantom rounds the gate removed."""
+    st, rr = removed.get("states", {}), removed.get("rounds", {})
+    what = ("phantom rounds removed (never played: a surrender's padding), with their "
+            "events, from everything the candidate gets")
+    if kind == "match":
+        detail = (what + "; the moments of surrender removed from the states "
+                  "(prediction rows for them are ignored): "
+                  + ", ".join(f"{sp} {st.get(sp, 0):,} states / {rr.get(sp, 0):,} rounds"
+                              for sp in ("train", "val", "test")))
+    else:
+        detail = (what + " (round states are played rounds only, so no state is "
+                  "removed): " + ", ".join(f"{sp} {rr.get(sp, 0):,} rounds"
+                                           for sp in ("train", "val", "test")))
+    return Requirement("surrender", "contract", "INFO", detail,
+                       numbers={"states": st, "rounds": rr})
 
 
 def sanity(kind: str, y, c) -> Requirement:
@@ -1501,131 +2766,6 @@ def calibration(y, c, b, groups, *, seed: int = 0, draws: int = ECE_DRAWS) -> Re
                 ece=e_c, ece_baseline=e_b, ece_diff_se=se)
 
 
-def _gain_over_constant(p, y, const: float, blue) -> float:
-    """Validation log-loss gain of `p` (P(Blue) or P(attackers)) over the
-    constant `const` (a training base rate of the same quantity), scored in
-    the gate's perspective."""
-    p = np.asarray(p, np.float64)
-    if blue is not None:
-        p, cc = np.where(blue, p, 1 - p), np.where(blue, const, 1 - const)
-    else:
-        cc = np.full(len(p), const)
-    return float(log_loss_rows(cc, y).mean() - log_loss_rows(p, y).mean())
-
-
-def _refit(cand, learn: _Learning, keys, file_p, all_ids, rng):
-    """Rule 3 on the learner: fit(declared training matches, true labels),
-    run by the gate on disguised inputs, must reproduce the prediction file.
-    Returns the requirement and the refit's validation predictions (None if
-    there are none)."""
-    if cand.fit is None:
-        return Requirement("refit", "3", "FAIL", "no fit(inputs, labels) callable: the "
-                           "gate cannot refit the learner"), None
-    if cand.stochastic and cand.seed is None:
-        return Requirement("refit", "3", "FAIL", "the learner declares itself stochastic "
-                           "but fixes no seed: its refit cannot be held to the file"), None
-    if not len(learn.lab_tr):
-        return Requirement("refit", "3", "FAIL", "no declared training match is an "
-                           "eligible development match the gate can refit on"), None
-    d = _Disguise.make(all_ids, rng)
-    args = [d.inputs(learn.x_tr), d.frame(learn.lab_tr)]
-    if cand.validation_fitted:
-        args += [d.inputs(learn.x_val), d.frame(learn.lab_val)]
-    try:
-        model = _call_fit(cand.fit, *args)
-        p = _run(model, d.inputs(learn.x_val), keys)
-    except CandidateError as e:
-        return Requirement("refit", "3", "FAIL", f"refit could not be run: {e}"), None
-    err = _max_abs(p, file_p)
-    n = learn.lab_tr["match_id"].nunique()
-    return _req("refit", "3", err <= TOLERANCE,
-                f"fit on the {n:,} declared training matches (true labels, disguised "
-                f"inputs" + (", plus validation for the declared components"
-                             if cand.validation_fitted else "")
-                + f"), then predict on all validation, reproduces the file to "
-                f"{err:.1e} (tolerance {TOLERANCE:g})"
-                + ("" if err <= TOLERANCE else
-                   ": the file does not come from this learner on these matches (a "
-                   "lookup by match id or calendar time, an undeclared component "
-                   "fitted on validation, or wrong training ids)"),
-                max_error=err, n_train=n), p
-
-
-def _shuffled(cand, learn: _Learning, kind, keys, y_true, blue, band_rows, all_ids,
-              seed, p_true) -> Requirement:
-    if cand.fit is None:
-        return Requirement("shuffled", "5", "FAIL",
-                           "no fit(inputs, labels) callable: the learner cannot be "
-                           "refitted on shuffled labels")
-    with_val = bool(cand.validation_fitted)
-    if p_true is None:        # the refit above failed; try once more, undisguised
-        try:
-            args = [learn.x_tr, learn.lab_tr] + ([learn.x_val, learn.lab_val]
-                                                 if with_val else [])
-            p_true = _run(_call_fit(cand.fit, *args), learn.x_val, keys)
-        except CandidateError as e:
-            return Requirement("shuffled", "5", "FAIL", f"refit failed: {e}")
-    g_true = _gain_over_constant(p_true, y_true, float(learn.lab_tr["y"].mean()), blue)
-    draws = shuffle_draws(cand.fit, learn, keys, y_true, blue, band_rows, all_ids, seed,
-                          pairs=SHUFFLE_PAIRS, with_val=with_val)
-    if isinstance(draws, str):
-        return Requirement("shuffled", "5", "FAIL", f"refit failed: {draws}")
-    limit = SHUFFLE_GAIN_SHARE * max(g_true, 0.0) + SHUFFLE_GAIN_FLOOR
-    bad = [x for x in draws if not (np.isfinite(x["gain"]) and x["gain"] <= limit)]
-    where = ("close validation states" if kind == "match"
-             else "round-start validation states")
-    detail = (f"learner refitted on train with outcomes permuted within day, "
-              f"{SHUFFLE_PAIRS} permutations each with its complement. Validation "
-              f"log-loss gain over a constant: true-label refit {g_true:+.4f}; "
-              f"shuffled refits " + ", ".join(f"{x['gain']:+.4f}" for x in draws)
-              + f" (each must be <= {SHUFFLE_GAIN_SHARE:g} x the true refit's gain + "
-              f"{SHUFFLE_GAIN_FLOOR:g} = {limit:.4f}). Reported, not deciding: AUC "
-              f"on {where} " + ", ".join(f"{x['auc']:.3f}" for x in draws))
-    if bad:
-        detail += ("; a refit on shuffled outcomes still predicts the true outcomes "
-                   "about as well as the real one: the learner takes them from "
-                   "somewhere other than the labels it is handed")
-    return Requirement("shuffled", "5", "FAIL" if bad else "PASS", detail,
-                       {"draws": draws, "true_gain": g_true, "limit": limit,
-                        "max_share": (max(x["gain"] for x in draws) / g_true
-                                      if g_true > 0 else float("nan")),
-                        "pair_mean_auc": float(np.mean([x["auc"] for x in draws]))})
-
-
-def shuffle_draws(fit, learn: _Learning, keys, y_true, blue, band_rows, all_ids, seed,
-                  *, pairs: int, with_val: bool = False):
-    """Refit `fit` on within-day permutations of the training labels and on
-    their complements; per refit, the validation log-loss gain over a
-    constant (the refit's own training base rate) and the AUC on `band_rows`,
-    both on true validation outcomes. Returns the draws, or the error message
-    if a refit failed."""
-    d = _Disguise.make(all_ids, np.random.default_rng([seed, 5]))
-    x_tr, x_val = d.inputs(learn.x_tr), d.inputs(learn.x_val)
-    y_tr = learn.lab_tr["y"].to_numpy()
-    y_va = learn.lab_val["y"].to_numpy()
-    draws = []
-    try:
-        for k in range(pairs):
-            rng = np.random.default_rng([seed, k])
-            perm = _permute_within_day(y_tr, learn.day_tr, rng)
-            perm_v = _permute_within_day(y_va, learn.day_val, rng)
-            for half, yy, yv in (("permuted", perm, perm_v),
-                                 ("complement", 1 - perm, 1 - perm_v)):
-                args = [x_tr, d.frame(learn.lab_tr.assign(y=yy.astype(np.int8)))]
-                if with_val:
-                    args += [x_val, d.frame(learn.lab_val.assign(y=yv.astype(np.int8)))]
-                p = _run(_call_fit(fit, *args), x_val, keys)
-                c = np.where(blue, p, 1 - p) if blue is not None else p
-                draws.append({"pair": k, "half": half,
-                              "gain": _gain_over_constant(p, y_true, float(np.mean(yy)),
-                                                          blue),
-                              "auc": _auc(y_true[band_rows], c[band_rows]),
-                              "p_sd": float(np.std(c))})
-    except CandidateError as e:
-        return str(e)
-    return draws
-
-
 # ---------------------------------------------------------------------------
 # Rule 8: reported, not deciding
 
@@ -1651,7 +2791,10 @@ def _group_table(y, c, b, t, mids, groups: dict, order: dict, draws: int) -> lis
     return lines
 
 
-def _report(prep, kind, c_val, p_test, draws) -> list[str]:
+def _report(prep, kind, c_val, p_test, draws, base=None, base_label="the baseline"
+            ) -> list[str]:
+    """Rule 8 tables. `base`: split -> baseline p replacing prep.base (the
+    declared prior's fitted-weight baseline), named in the header."""
     out = []
     for sp, c in (("validation", c_val), ("dev-test", p_test)):
         st = prep.states["val" if sp == "validation" else "test"]
@@ -1666,7 +2809,7 @@ def _report(prep, kind, c_val, p_test, draws) -> list[str]:
             if kind == "match":
                 c = np.where(st["blue_view"].to_numpy(bool), c, 1 - c)
         y = st["y"].to_numpy(np.float64)
-        b = prep.base["val" if sp == "validation" else "test"]
+        b = (base or prep.base)["val" if sp == "validation" else "test"]
         t = st["started_at"].to_numpy(np.int64)
         mids = bl._obj(st["match_id"])
         if kind == "match":
@@ -1689,8 +2832,8 @@ def _report(prep, kind, c_val, p_test, draws) -> list[str]:
                  "time_bucket": bl.bucket_order(TIME_BUCKETS),
                  "close": ["close", "not"]}
         out.append(f"  {sp} ({len(st):,} states, {len(set(mids)):,} matches, "
-                   f"{len(np.unique(t // DAY))} days); reported, not deciding. "
-                   f"Overtime is the OT row of rounds_played.")
+                   f"{len(np.unique(t // DAY))} days); reported, not deciding; "
+                   f"base = {base_label}. Overtime is the OT row of rounds_played.")
         out += _group_table(y, c, b, t, mids, groups, order, draws)
     return out
 
@@ -1710,28 +2853,64 @@ class GateRefused(Exception):
 @dataclass(frozen=True)
 class RunToken:
     """Proof that a run's "started" line is in the ledger. Only start_run
-    makes one; load_development and judge (on real data) require one."""
+    makes one. One token, one judgement: load_development needs a fresh
+    one, judge consumes it and writes the verdict line, and after that the
+    token opens nothing."""
     run_id: str
     kind: str | None
     attempt: int
 
 
 _ISSUED: dict[str, RunToken] = {}
+_STATE: dict[str, str] = {}          # run_id -> issued | judging | finished
 
 
-def _require_token(token) -> None:
+def run_state(token) -> str | None:
+    return _STATE.get(token.run_id) if isinstance(token, RunToken) else None
+
+
+def _require_token(token, allow=("issued",)) -> None:
     if not isinstance(token, RunToken) or _ISSUED.get(token.run_id) is not token:
         raise GateRefused(
             "development data is loaded and judged only through tools/inmatch_gate.py, "
             "which writes the run's ledger line first (gate.start_run). Synthetic "
             "DevData (tests) needs no token.")
+    if _STATE.get(token.run_id) not in allow:
+        raise GateRefused(f"this run's token is {_STATE.get(token.run_id)}: one token "
+                          f"opens one judgement; start a new run (a new ledger line)")
+
+
+def _check_access(data, allow) -> RunToken | None:
+    """The token of development data, checked; None for synthetic data. Data
+    marked synthetic that looks real (the size of the extraction, or Riot
+    match ids) is refused: a DevData assembled by hand from split.load must
+    not be judged unledgered. What this cannot catch is documented."""
+    if getattr(data, "origin", "synthetic") == "synthetic":
+        if _looks_real(data.index):
+            raise GateRefused(
+                f"this DevData is marked synthetic but looks like development data "
+                f"({len(data.index):,} matches, or real match ids): load it with "
+                f"load_development, through tools/inmatch_gate.py, so the run is "
+                f"ledgered")
+        return None
+    tok = getattr(data, "token", None)
+    _require_token(tok, allow)
+    return tok
+
+
+def _claim(data) -> RunToken | None:
+    """judge's entry: consume the run's token (None for synthetic data)."""
+    tok = _check_access(data, allow=("issued",))
+    if tok is not None:
+        _STATE[tok.run_id] = "judging"
+    return tok
 
 
 def load_development(token: RunToken, kind: str, columns: dict | None = None) -> DevData:
     """Development rows through split.load, the only sanctioned reader.
-    Requires the token of a run already in the ledger. Columns: the gate's
-    own plus whatever the candidate declared it needs (everything, if it
-    declared nothing)."""
+    Requires the fresh token of a run already in the ledger. Columns: the
+    gate's own plus whatever the candidate declared it needs (everything, if
+    it declared nothing)."""
     _require_token(token)
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}, not {kind!r}")
@@ -1740,21 +2919,49 @@ def load_development(token: RunToken, kind: str, columns: dict | None = None) ->
     ec = want.get("events")
     rcols = None if rc is None else sorted(set(rc) | set(GATE_ROUND_COLS))
     from valwr.inmatch import features
+    _mem("start")
     index = dsplit.load("match_index", eligible_only=False,
                         columns=["winner", "map", "eligible"])
-    frames = {sp: features.load(BASELINE_FEATURES, [sp], labels=BASELINE_LABELS)
-              for sp in dsplit.DEV_SPLITS}
-    rounds = dsplit.load("rounds", columns=rcols)
+    index.drop(columns="split", inplace=True)
+    _mem("load: match index")
+    # The biggest table first, while nothing else is held.
     need_events = kind == "round" or ec is None or len(ec) > 0
+    dtypes = {}
     if need_events:
         ecols = None if ec is None else sorted(set(ec) | set(GATE_EVENT_COLS))
-        events = dsplit.load("events", columns=ecols)
+        events, dtypes["events"] = _load_by_split("events", ecols)
     else:
         events = pd.DataFrame({"match_id": [], "round_no": [], "started_at": []})
-    for df in (index, rounds, events):
-        if "split" in df:
-            df.drop(columns="split", inplace=True)
-    return DevData(index, rounds, events, frames, origin="development", token=token)
+    rounds, dtypes["rounds"] = _load_by_split("rounds", rcols)
+    frames = {}
+    for sp in dsplit.DEV_SPLITS:
+        frames[sp] = features.load(BASELINE_FEATURES, [sp], labels=BASELINE_LABELS)
+        _mem(f"load: baseline frame {sp}")
+    LOAD_STAGES[:] = list(_STAGES)
+    return DevData(index, rounds, events, frames, origin="development", token=token,
+                   dtypes=dtypes)
+
+
+def _load_by_split(dataset: str, columns) -> tuple[pd.DataFrame, dict]:
+    """One development table read a split at a time (split.load reads only
+    that split's days), each part shrunk (see _shrink) before the next is
+    read, then stacked a column at a time (_stack): the whole table is never
+    held twice, nor read at once. Rows come train, val, test, each split in
+    the order split.load gives. Returns the table and the dtypes split.load
+    gave it."""
+    parts, loaded = [], {}
+    for sp in dsplit.DEV_SPLITS:
+        df = dsplit.load(dataset, [sp], columns=columns)
+        df.drop(columns="split", inplace=True)
+        for c in df.columns:
+            loaded.setdefault(c, df[c].dtype)
+        df, _ = _shrink(df, inplace=True)
+        parts.append({c: df[c] for c in df.columns})
+        del df
+        _mem(f"load: {dataset} {sp}")
+    out = _stack(parts)
+    _mem(f"load: {dataset} stacked")
+    return out, loaded
 
 
 # ---------------------------------------------------------------------------
@@ -1804,6 +3011,8 @@ def load_candidate(path) -> tuple[Candidate, bytes]:
         raise CandidateError(f"{path.name} defines no CANDIDATE of type Candidate")
 
     def resolve(x, what):
+        if isinstance(x, str) and x in (GATE_REFIT, ALL_TRAIN):
+            return x
         if isinstance(x, (str, Path)) and not Path(x).is_absolute():
             x = path.parent / x
         return confine(x, what)
@@ -1811,7 +3020,35 @@ def load_candidate(path) -> tuple[Candidate, bytes]:
     cand.train_match_ids = resolve(cand.train_match_ids, "training-id file")
     if cand.prior and isinstance(cand.prior, dict):
         cand.prior = {**cand.prior, "table": resolve(cand.prior.get("table"), "prior table")}
+    cand.artifacts = [resolve(a, "artifact") for a in (cand.artifacts or [])]
+    cand.modules = loaded_modules()
     return cand, source
+
+
+def _modules_now(cand) -> dict:
+    """The candidate's modules at its verdict: those loaded with it, plus any
+    it imported later, inside fit or predict. (The candidate digest is taken
+    at load, so it covers only the former.)"""
+    return {**cand.modules, **loaded_modules()} if cand.modules else {}
+
+
+def loaded_modules() -> dict[str, str]:
+    """sha256 of every loaded module in this package or a candidate
+    folder: the code a judgement ran, beyond the candidate file itself."""
+    dirs = (Path(__file__).resolve().parent, *CANDIDATE_DIRS)
+    out = {}
+    for m in list(sys.modules.values()):
+        f = getattr(m, "__file__", None)
+        if not f:
+            continue
+        fp = Path(f).resolve()
+        if fp.suffix == ".py" and any(_under(fp, d) for d in dirs):
+            try:
+                key = fp.relative_to(ROOT).as_posix()
+            except ValueError:
+                key = str(fp)
+            out[key] = _sha_file(fp)
+    return dict(sorted(out.items()))
 
 
 def _feed(h, x) -> None:
@@ -1836,10 +3073,16 @@ def candidate_digest(cand: Candidate, source: bytes | None = None) -> str:
     _feed(h, cand.predictions)
     _feed(h, cand.train_match_ids if isinstance(cand.train_match_ids, (str, Path))
           else sorted(_ids(cand.train_match_ids)))
-    _feed(h, (cand.prior or {}).get("table"))
+    table = (cand.prior or {}).get("table")
+    _feed(h, table)
+    if isinstance(table, (str, Path)):
+        _feed(h, prior_manifest_path(table))
+    for a in cand.artifacts or []:
+        _feed(h, a)
     _feed(h, {"train_end": cand.train_end, "validation_fitted": cand.validation_fitted,
               "prior_scheme": (cand.prior or {}).get("scheme"),
-              "stochastic": cand.stochastic, "seed": cand.seed})
+              "artifacts": [str(a) for a in cand.artifacts or []],
+              "modules": cand.modules})
     return h.hexdigest()
 
 
@@ -1933,6 +3176,7 @@ def start_run(argv, kind: str | None, candidate_path=None) -> RunToken:
              "cwd": os.getcwd(), "pid": os.getpid()})
     token = RunToken(run_id, kind, attempt)
     _ISSUED[run_id] = token
+    _STATE[run_id] = "issued"
     return token
 
 
@@ -1950,21 +3194,38 @@ def unfinished_runs(kind, exclude: str | None = None) -> list[dict]:
 
 def finish_run(token: RunToken, entry: dict) -> dict:
     """Write the run's verdict line (referencing its started line); return
-    the attempt number and the runs of this kind that never finished."""
+    the attempt number and the runs of this kind that never finished. A run
+    gets one verdict line: a second is refused."""
+    if _STATE.get(token.run_id) == "finished":
+        raise GateRefused("this run's verdict line is already in the ledger")
     _append({**entry, "event": "verdict", "run_id": token.run_id,
               "attempt": token.attempt, "started_kind": token.kind})
-    return {"attempt": token.attempt,
+    _STATE[token.run_id] = "finished"
+    return {"attempt": token.attempt, "kind": token.kind,
+            "unfinished": unfinished_runs(token.kind, exclude=token.run_id)}
+
+
+def run_info(token: RunToken) -> dict:
+    """What finish_run returned, for a run whose verdict judge wrote."""
+    return {"attempt": token.attempt, "kind": token.kind,
             "unfinished": unfinished_runs(token.kind, exclude=token.run_id)}
 
 
 def ledger_entry(kind, candidate, digest, verdict, *, result: Result | None = None,
-                 error: str | None = None) -> dict:
+                 error: str | None = None, model_kind: str | None = None,
+                 resources: dict | None = None, modules: dict | None = None) -> dict:
     commit, dirty = _git()
     entry = {
         "timestamp": _now(), "commit": commit, "dirty": dirty, "kind": kind,
         "candidate": candidate, "candidate_sha256": digest, "verdict": verdict,
         "false_pass_simulated": false_pass_text(),
     }
+    if model_kind is not None:
+        entry["model_kind"] = model_kind
+    if resources is not None:
+        entry["resources"] = resources
+    if modules:
+        entry["candidate_modules"] = modules
     if result is not None:
         entry["check_seed"] = result.check_seed
         entry["baseline"] = result.baseline
@@ -1972,9 +3233,82 @@ def ledger_entry(kind, candidate, digest, verdict, *, result: Result | None = No
         entry["requirements"] = {r.name: {"rule": r.rule, "status": r.status,
                                           "detail": r.detail, "numbers": r.numbers}
                                  for r in result.requirements}
+        decl = {r.name: r for r in result.requirements}.get("declared")
+        for k in ("prior_table_sha256", "prior_manifest_sha256"):
+            if decl is not None and decl.numbers.get(k):
+                entry[k] = decl.numbers[k]
     if error is not None:
         entry["error"] = error
     return entry
+
+
+_STAGES: list = []                 # (stage, seconds, rss GB, peak GB) of this judgement
+LOAD_STAGES: list = []             # the same, for the last load_development
+
+
+def _mem(stage: str) -> None:
+    """Record memory at a stage of a judgement (and print it to stderr when
+    VALWR_GATE_MEMLOG is set), so a run over budget can be attributed."""
+    try:
+        import psutil
+        mi = psutil.Process().memory_info()
+        rss = round(mi.rss / 2**30, 2)
+        peak = round(getattr(mi, "peak_wset", mi.rss) / 2**30, 2)
+        priv = round(getattr(mi, "private", 0) / 2**30, 2)
+        ppeak = round(getattr(mi, "peak_pagefile", 0) / 2**30, 2)
+    except ImportError:
+        rss = peak = priv = ppeak = None
+    t = round(time.time() - (_STAGES[0][1] if _STAGES and stage != "start" else time.time()), 1)
+    if stage == "start":
+        _STAGES.clear()
+        _STAGES.append((stage, time.time(), rss, peak))
+        if os.environ.get("VALWR_GATE_MEMLOG"):
+            print(f"[gate] start: rss {rss} GB peak {peak} GB", file=sys.stderr,
+                  flush=True)
+        return
+    _STAGES.append((stage, t, rss, peak))
+    if os.environ.get("VALWR_GATE_MEMLOG"):
+        print(f"[gate] {stage}: {t}s rss {rss} GB peak {peak} GB (private {priv} GB, "
+              f"peak {ppeak} GB)", file=sys.stderr, flush=True)
+    if os.environ.get("VALWR_GATE_MEMLOG") == "2":
+        _held()
+
+
+def _held() -> None:
+    """Diagnostics (VALWR_GATE_MEMLOG=2): every live DataFrame over 20 MB."""
+    import gc
+    seen = []
+    for o in gc.get_objects():
+        if isinstance(o, pd.DataFrame):
+            try:
+                b = int(o.memory_usage(deep=False, index=False).sum())
+            except Exception:                 # noqa: BLE001 -- diagnostics only
+                continue
+            if b > 20 * 2**20:
+                seen.append((b, o.shape, list(o.columns)[:6]))
+    for b, shape, cols in sorted(seen, reverse=True)[:15]:
+        print(f"[gate]    held frame {b / 2**20:.0f} MB {shape} {cols}", file=sys.stderr,
+              flush=True)
+
+
+def _resources(t0: float) -> dict:
+    """Run time, and the process's peak working set where the OS reports it."""
+    out = {"seconds": round(time.time() - t0, 1)}
+    if LOAD_STAGES:
+        out["load_stages"] = [{"stage": a, "seconds": b, "rss_gb": c, "peak_gb": d}
+                              for a, b, c, d in LOAD_STAGES[1:]]
+    if len(_STAGES) > 1:
+        out["loaded"] = {"rss_gb": _STAGES[0][2], "peak_gb": _STAGES[0][3]}
+        out["stages"] = [{"stage": a, "seconds": b, "rss_gb": c, "peak_gb": d}
+                         for a, b, c, d in _STAGES[1:]]
+    try:
+        import psutil
+        mi = psutil.Process().memory_info()
+        peak = getattr(mi, "peak_wset", None)
+        out["peak_working_set_gb" if peak else "rss_gb"] = round((peak or mi.rss) / 2**30, 2)
+    except ImportError:
+        pass
+    return out
 
 
 def _jsonable(x):
@@ -1988,8 +3322,9 @@ def _jsonable(x):
 
 
 def attempt_lines(kind, info: dict) -> list[str]:
-    lines = [f"(attempt {info['attempt']} for {kind} models, recorded in "
-             f"{ledger_display()})"]
+    what = "smoke runs (never attempts of a model kind)" if kind == SMOKE \
+        else f"{kind} models"
+    lines = [f"(attempt {info['attempt']} for {what}, recorded in {ledger_display()})"]
     un = info.get("unfinished") or []
     if un:
         lines.append(f"  {len(un)} earlier {kind} run(s) never finished and count as "
@@ -2016,7 +3351,7 @@ def render(result: Result, info) -> str:
     lines.append("  If this candidate was chosen by looking at this validation slice, "
                  "its margin here is optimistic.")
     failed = [r.name for r in result.requirements if not r.ok]
-    head, *rest = attempt_lines(result.kind, info)
+    head, *rest = attempt_lines(info.get("kind") or result.kind, info)
     lines.append(f"\n  {'FAIL: ' + ', '.join(failed) if failed else 'PASS'}   {head}")
     lines += rest
     return "\n".join(lines)
@@ -2057,7 +3392,7 @@ def _att_econ(f: pd.DataFrame) -> np.ndarray:
 
 def reference_learners(kind: str) -> dict[str, Callable]:
     """Honest learners whose refits on shuffled outcomes check
-    SHUFFLE_GAIN_SHARE on real data: label-symmetric ones and ones that are
+    the rule 5 share on real data: label-symmetric ones and ones that are
     not (class weights, a monotone constraint)."""
     from sklearn.isotonic import IsotonicRegression
     from sklearn.linear_model import LogisticRegression
@@ -2142,11 +3477,9 @@ def baseline_report(data: DevData, kind: str, *, null_pairs: int = 0,
     """The gate's baseline numbers on development validation, through the
     same prepare() a judgement uses; optionally the null study behind rule
     5's thresholds. Judges nothing."""
-    if getattr(data, "origin", "synthetic") != "synthetic":
-        _require_token(getattr(data, "token", None))
-    import time
+    _check_access(data, allow=("issued",))
     t0 = time.time()
-    prep = prepare(kind, data)
+    prep = _prepare(kind, data)
     st = prep.states["val"]
     y, b = st["y"].to_numpy(np.float64), prep.base["val"]
     ll = log_loss_rows(b, y)
@@ -2171,7 +3504,7 @@ def baseline_report(data: DevData, kind: str, *, null_pairs: int = 0,
                               for lab in bl.bucket_order(TIME_BUCKETS)
                               if (st["t_bucket"].to_numpy() == lab).any()})
     r = prep.rounds
-    first = r[(r["split"] == "val") & (r["round_no"] == 0)]
+    first = _edge(r[(r["split"] == "val") & (r["round_no"] == 0)], prep.dtypes.get("rounds", {}))
     cols = [c for c in ROUND_START_FEATURES if c in first.columns]
     g = first.groupby([first[c].astype(str) for c in cols], dropna=False).size()
     out["opening_groups"] = {"matches": int(len(first)), "groups": int(len(g)),
@@ -2185,29 +3518,28 @@ def baseline_report(data: DevData, kind: str, *, null_pairs: int = 0,
             train_ids = [train_ids[i] for i in sorted(pick)]
         out["null_study_train_matches"] = len(train_ids)
         learn = _learning(prep, prep.matches, kind, KEYS[kind], train_ids)
+        pool = _Pool(prep, prep.matches)
         all_ids = bl._obj(prep.index["match_id"])
+        ident = _Disguise.identity()
         study = {}
         for name, fit in reference_learners(kind).items():
             try:
-                p_true = _run(_call_fit(fit, learn.x_tr, learn.lab_tr), learn.x_val,
-                              KEYS[kind])
+                p_true = _rerun_all(_call_fit(fit, learn.inputs(), learn.lab_tr), pool, st,
+                                    KEYS[kind], ident)
+                draws = shuffle_draws(fit, learn, pool, st, KEYS[kind], y, blue, b,
+                                      band, all_ids, seed, pairs=null_pairs)
             except CandidateError as e:
                 study[name] = {"error": str(e)}
                 continue
-            g_true = _gain_over_constant(p_true, y, float(learn.lab_tr["y"].mean()), blue)
-            draws = shuffle_draws(fit, learn, KEYS[kind], y, blue, band, all_ids,
-                                  seed, pairs=null_pairs)
-            if isinstance(draws, str):
-                study[name] = {"error": draws}
-                continue
-            gains = [x["gain"] for x in draws]
-            study[name] = {"true_gain": round(g_true, 6),
-                           "gain": [round(g, 6) for g in gains],
-                           "max_share": (round(max(gains) / g_true, 4) if g_true > 0
-                                         else None),
-                           "auc": [round(x["auc"], 4) for x in draws],
-                           "max_abs_auc_dev": round(float(max(abs(x["auc"] - 0.5)
-                                                              for x in draws)), 4)}
+            c = np.where(blue, p_true, 1 - p_true) if blue is not None else p_true
+            g_true = float((log_loss_rows(b[band], y[band])
+                            - log_loss_rows(c[band], y[band])).mean())
+            study[name] = {"true_gain_vs_baseline": round(g_true, 6),
+                           "gain_vs_baseline": [round(x["gain_vs_baseline"], 6)
+                                                for x in draws],
+                           "gain_vs_constant": [round(x["gain_vs_constant"], 6)
+                                                for x in draws],
+                           "auc": [round(x["auc"], 4) for x in draws]}
         out["null_study"] = study
     out["seconds"] = round(time.time() - t0, 1)
     return out

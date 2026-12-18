@@ -569,6 +569,7 @@ class _LedgerLock:
     once cannot both count n looks and both write look #n. A lock older than
     STALE seconds is a crashed writer's and is taken over."""
     STALE = 600
+    WAIT = 120
 
     def __init__(self, path: Path):
         self.lock = Path(str(path) + ".lock")
@@ -577,17 +578,24 @@ class _LedgerLock:
         import os
         import time
         Path(self.lock).parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.WAIT
         while True:
             try:
                 os.close(os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
                 return self
-            except FileExistsError:
+            except (FileExistsError, PermissionError):
+                # Windows answers PermissionError while another writer's lock
+                # file is being deleted: held, not refused.
                 try:
                     if time.time() - self.lock.stat().st_mtime > self.STALE:
                         self.lock.unlink()
                         continue
                 except FileNotFoundError:
                     continue
+                except PermissionError:
+                    pass
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{self.lock} held for over {self.WAIT}s") from None
                 time.sleep(0.02)
 
     def __exit__(self, *exc):

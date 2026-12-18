@@ -17,6 +17,7 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import dataclasses
 import subprocess
 import sys
 
@@ -72,7 +73,19 @@ def _plant_signal(m: dict, s: float) -> dict:
     return m
 
 
-def synth(seed: int = 0, per_day: dict | None = None) -> G.DevData:
+def _surrendered(w: list[str]) -> tuple[list[str], int]:
+    """The same match surrendered two rounds before its end by the team
+    behind: the last two rounds become phantom rounds awarded to the leader."""
+    cut = len(w) - 2
+    b, r = w[:cut].count("Blue"), w[:cut].count("Red")
+    lead = "Blue" if b >= r else "Red"
+    return w[:cut] + [lead, lead], cut
+
+
+def synth(seed: int = 0, per_day: dict | None = None,
+          surrender_every: int | None = None) -> G.DevData:
+    """surrender_every=n: every n-th match of a day is surrendered, its
+    phantom rounds carrying no buy (loadout 0), as in the development data."""
     per_day = per_day or PER_DAY
     rng = np.random.default_rng(seed)
     idx, rounds, events = [], [], []
@@ -81,10 +94,21 @@ def synth(seed: int = 0, per_day: dict | None = None) -> G.DevData:
         for d in range(n_days):
             for k in range(per_day[sp]):
                 s = float(rng.normal())
-                m = _plant_signal(build_match(f"{sp}{d:02d}x{k:03d}",
-                                              t0 + d * DAY + 600 + 60 * k,
-                                              _winners(rng, s), map_name=MAPS[k % 3]), s)
+                w, cut = _winners(rng, s), None
+                if surrender_every and k % surrender_every == 1:
+                    w, cut = _surrendered(w)
+                m = build_match(f"{sp}{d:02d}x{k:03d}", t0 + d * DAY + 600 + 60 * k, w,
+                                surrender_from=cut, map_name=MAPS[k % 3])
+                for r in m["rounds"]:
+                    if r["result"] == "Surrendered":
+                        r["stats"] = []
+                m = _plant_signal(m, s)
                 i, r, e, _ = extract.extract_match(m)
+                if cut is not None and e:
+                    # The API lists no events for a phantom round; give each one
+                    # an event anyway, so the gate's removal of them is tested.
+                    e = e + [dict(e[-1], round_no=x["round_no"], seq=0, t_ms=1_000)
+                             for x in r if not x["post_played"]]
                 raw[sp].append(m)
                 idx.append(i)
                 rounds += r
@@ -100,6 +124,14 @@ def private_ledger(tmp_path, monkeypatch):
     path = tmp_path / "inmatch_gate_ledger.jsonl"
     monkeypatch.setattr(G, "LEDGER", path)
     return path
+
+
+@pytest.fixture(autouse=True)
+def fewer_round_cuts(monkeypatch):
+    """Kind B cuts every state of every round of each sampled match (about
+    1,400 predict calls for 8 matches). Three keep the suite quick; the
+    coverage test below holds whatever the number."""
+    monkeypatch.setitem(G.CHECK_MATCHES, "round", 3)
 
 
 @pytest.fixture(scope="module")
@@ -353,8 +385,7 @@ def test_a_candidate_with_a_true_gain_passes(data, prep_a):
     assert out["primary"].numbers["gain"] > 2 * out["primary"].numbers["se"]
     assert out["refit"].numbers["max_error"] <= G.TOLERANCE
     assert out["consistency"].numbers["matches"] == prep_a.states["val"]["match_id"].nunique()
-    # An honest learner on shuffled outcomes keeps little of its real gain.
-    assert out["shuffled"].numbers["max_share"] < G.SHUFFLE_GAIN_SHARE
+    assert out["shuffled"].status == "INFO"            # rule 5 is reported only
 
 
 def test_a_candidate_identical_to_the_baseline_fails_for_want_of_gain(data, prep_a):
@@ -386,67 +417,30 @@ def test_a_non_antisymmetric_candidate_fails(data, prep_a):
     assert res.verdict == "FAIL"
 
 
-def test_a_learner_that_ignores_the_labels_it_is_handed_fails_the_shuffled_check(
+def test_rule_5_is_reported_only_and_never_fails_a_learner_that_reads_training_outcomes(
         data, prep_a):
+    """A match learner may read the training rounds' outcomes (a round
+    sub-model trained on post_winner, or the final score). Shuffling the
+    labels cannot take those out of the inputs, so its shuffled refits keep
+    the gain; the review showed a rule built on that failed honest designs.
+    Rule 5 is reported, status INFO, and decides nothing."""
     res, out = run(match_candidate(prep_a, gain=True, true_outcomes=True), data, prep_a)
-    assert out["shuffled"].status == "FAIL", out["shuffled"].detail
-    assert out["shuffled"].numbers["max_share"] > 0.95
-    assert out["no_future"].ok, "its predictions use no future: only the refit betrays it"
-
-
-def fit_sign_aligned(x, labels):
-    """(E3) Targets from the final score counted in the inputs; the labels it
-    is handed only choose the sign."""
-    f = _blue_view(x)
-    r = x.rounds[x.rounds["post_played"].astype(bool)]
-    won = r.groupby(r["match_id"].astype(str))["post_winner"].agg(
-        lambda w: int((w == "Blue").sum() > (w == "Red").sum()))
-    lab = dict(zip(labels["match_id"].astype(str), labels["y"]))
-    m = sorted(set(won.index) & set(lab))
-    if np.corrcoef([won[k] for k in m], [lab[k] for k in m])[0, 1] < 0:
-        won = 1 - won
-    y = f["match_id"].map(won).to_numpy(float)
-    return ScoreModel(bl.ScoreTable().fit(*_score_args(f), y))
-
-
-def test_e3_a_learner_using_the_labels_only_for_a_sign_fails_the_shuffled_check(
-        data, prep_a):
-    cand = match_candidate(prep_a, "sign-aligned")
-    cand.fit = fit_sign_aligned
-    model = fit_sign_aligned(_inputs(prep_a, "train"), _labels(prep_a))
-    cand.predict = model
-    cand.predictions = pd.concat([model(_inputs(prep_a, sp)) for sp in ("val", "test")])
-    out = run(cand, data, prep_a)[1]
-    assert out["shuffled"].status == "FAIL", out["shuffled"].detail
-    halves = [x["gain"] for x in out["shuffled"].numbers["draws"]]
-    # One half of every pair keeps the full gain, whichever sign it picked.
-    assert max(halves[0:2]) > 0.95 * out["shuffled"].numbers["true_gain"]
-    assert max(halves[2:4]) > 0.95 * out["shuffled"].numbers["true_gain"]
-    assert out["refit"].ok and out["consistency"].ok, "it is consistent; only rule 5 sees it"
-
-
-def test_an_honest_monotone_learner_is_not_failed_by_the_shuffled_check(data, prep_a):
-    """Isotonic in the score difference: not label-symmetric, so its two
-    halves do not mirror; it must still pass rule 5."""
-    fit = G.reference_learners("match")["isotonic in score difference (monotone, not "
-                                        "label-symmetric)"]
-    model = fit(_inputs(prep_a, "train"), _labels(prep_a))
-    cand = G.Candidate("match", "isotonic", pd.concat([model(_inputs(prep_a, sp))
-                                                       for sp in ("val", "test")]),
-                       predict=model, fit=fit,
-                       train_match_ids=sorted(set(prep_a.states["train"]["match_id"])),
-                       train_end=B.train_end)
-    out = run(cand, data, prep_a)[1]
-    assert out["shuffled"].status == "PASS", out["shuffled"].detail
-    aucs = [x["auc"] for x in out["shuffled"].numbers["draws"]]
-    assert abs(aucs[0] + aucs[1] - 1) > 0.01, "precondition: the halves do not mirror"
+    sh = out["shuffled"]
+    assert sh.status == "INFO" and sh.ok and "reported only" in sh.detail
+    assert len(sh.numbers["draws"]) == 2 * G.SHUFFLE_PAIRS
+    assert max(x["gain_vs_baseline"] for x in sh.numbers["draws"]) > \
+        0.9 * sh.numbers["true_gain_vs_baseline"], "it keeps its gain on shuffled labels"
+    assert out["refit"].ok and out["no_future"].ok and out["consistency"].ok
+    assert res.verdict == ("PASS" if out["primary"].ok and out["calibration"].ok
+                           else "FAIL")
 
 
 def test_a_candidate_without_a_fit_callable_fails(data, prep_a):
     cand = match_candidate(prep_a, gain=True)
     cand.fit = None
-    out = run(cand, data, prep_a)[1]
-    assert out["shuffled"].status == "FAIL" and out["refit"].status == "FAIL"
+    res, out = run(cand, data, prep_a)
+    assert out["refit"].status == "FAIL" and res.verdict == "FAIL"
+    assert out["shuffled"].status == "INFO" and "not run" in out["shuffled"].detail
 
 
 def test_a_candidate_that_cannot_be_rerun_on_truncated_input_fails(data, prep_a):
@@ -489,7 +483,9 @@ def test_predictions_must_cover_every_validation_state(data, prep_a):
     assert out["predictions"].status == "FAIL" and "have no prediction" in \
         out["predictions"].detail
     assert res.verdict == "FAIL"
-    assert all(r.status == "NOT RUN" for r in res.requirements[1:])
+    # "surrender" is the INFO count of phantom rounds removed in preparing.
+    assert all(r.status == "NOT RUN" for r in res.requirements
+               if r.name not in ("predictions", "slice", "surrender"))
 
 
 def test_training_rows_must_all_precede_train_end(data, prep_a):
@@ -512,23 +508,39 @@ def test_declared_training_ids_that_are_not_what_the_model_saw_fail_the_refit(da
     out = run(cand, data, prep_a)[1]
     assert out["slice"].status == "PASS"
     assert out["refit"].status == "FAIL", out["refit"].detail
-    assert "wrong training ids" in out["refit"].detail
+    assert "not the ones the model saw" in out["refit"].detail
+    assert out["refit"].numbers["max_error"] > G.REFIT_SMALL_ERROR
 
 
-def test_a_stochastic_learner_must_fix_its_seed(data, prep_a):
+def test_a_refit_that_misses_by_a_hair_is_told_to_make_fit_deterministic(data, prep_a):
+    """An unseeded random draw in fit: the refit misses the file by about
+    1e-6, and the message names determinism, not a lookup."""
     cand = match_candidate(prep_a, gain=True)
-    cand.stochastic = True
-    assert run(cand, data, prep_a)[1]["refit"].status == "FAIL"
-    cand.seed = 11
-    assert run(cand, data, prep_a)[1]["refit"].status == "PASS"
+    inner_fit = cand.fit
+
+    def noisy_fit(x, labels):
+        m = inner_fit(x, labels)
+        m.bias = float(np.random.default_rng().normal(0, 1e-6))
+        return m
+    cand.fit = noisy_fit
+    d = run(cand, data, prep_a)[1]["refit"]
+    assert d.status == "FAIL" and d.numbers["max_error"] <= G.REFIT_SMALL_ERROR
+    assert "deterministic" in d.detail and "lookup" not in d.detail
 
 
-def test_a_component_fitted_on_validation_must_be_declared_out_of_fold(data, prep_a):
-    cand = match_candidate(prep_a, gain=True)
-    cand.validation_fitted = [{"name": "isotonic calibrator", "scheme": "in-sample"}]
-    assert run(cand, data, prep_a)[1]["declared"].status == "FAIL"
-    cand.validation_fitted = [{"name": "isotonic calibrator", "scheme": "time-forward"}]
-    assert run(cand, data, prep_a)[1]["declared"].status == "PASS"
+def test_components_fitted_on_validation_are_refused_in_this_epoch(data, prep_a):
+    """In review an in-sample validation stage declared out of fold passed
+    every rule. Whatever scheme is declared, the candidate is refused and
+    nothing else is run."""
+    for scheme in ("in-sample", "time-forward", "grouped-k-fold"):
+        cand = match_candidate(prep_a, gain=True)
+        cand.validation_fitted = [{"name": "isotonic calibrator", "scheme": scheme}]
+        res, out = run(cand, data, prep_a)
+        assert res.verdict == "FAIL"
+        d = out["declared"]
+        assert d.status == "FAIL" and "fit everything inside the training slice" in d.detail
+        assert all(out[k].status == "NOT RUN" for k in
+                   ("predictions", "consistency", "refit", "primary"))
 
 
 class Calibrated:
@@ -598,8 +610,9 @@ class PriorModel:
     """A wrapper that puts the declared prior at 0-0 and keeps the inner
     model's antisymmetry everywhere else."""
 
-    def __init__(self, inner, prior_from_inputs=True, table=None):
+    def __init__(self, inner, prior_from_inputs=True, table=None, shift=0.0):
         self.inner, self.from_inputs, self.table = inner, prior_from_inputs, table
+        self.shift = shift
 
     def __call__(self, x):
         out = self.inner(x)
@@ -608,58 +621,142 @@ class PriorModel:
         else:
             prior = self.table
         first = out["round_no"].to_numpy() == 0
-        pr = out["match_id"].astype(str).map(prior).to_numpy(float)
+        pr = out["match_id"].astype(str).map(prior).fillna(0.5).to_numpy(float) + self.shift
         out["p"] = np.where(first, pr, out["p"].to_numpy())
         return out
 
 
-def _prior_table(prep, rng, informative=0.0, in_sample=False):
+WEEK = 7 * DAY
+
+
+def _prior_table(prep, rng, informative=0.0, in_sample=False, c=None):
+    """A prior for every development match, fitted through the end of the
+    week before the match (weekly folds), or through the day after it.
+    With c: p = sigmoid(c * (2 won - 1) + N(0, 0.3)), a weak prior whose AUC
+    grows with c."""
     idx = prep.index
     blue_won = (idx["winner"] == "Blue").to_numpy(float)
-    p = np.clip(0.5 + informative * (blue_won - 0.5) + rng.normal(0, 0.02, len(idx)),
-                0.05, 0.95)
-    ft = idx["started_at"].to_numpy() + (DAY if in_sample else -DAY)
+    if c is None:
+        p = np.clip(0.5 + informative * (blue_won - 0.5) + rng.normal(0, 0.02, len(idx)),
+                    0.05, 0.95)
+    else:
+        p = _sig(c * (2 * blue_won - 1) + rng.normal(0, 0.3, len(idx)))
+    start = idx["started_at"].to_numpy()
+    ft = start + DAY if in_sample else start // WEEK * WEEK - 1
     return pd.DataFrame({"match_id": idx["match_id"].astype(str), "p": p,
                          "fitted_through": ft})
 
 
-def _with_prior(prep, table, **kw):
+def write_prior(folder, table, *, manifest=True) -> pathlib.Path:
+    """The table as a file, with the manifest the gate requires beside it."""
+    path = folder / "prior.csv"
+    table.to_csv(path, index=False)
+    if manifest:
+        folds = {f"w{int(v)}": {"fitted_through": int(v), "fitted_through_min": int(v),
+                                "matches": int(n)}
+                 for v, n in table["fitted_through"].value_counts().items()}
+        G.prior_manifest_path(path).write_text(json.dumps({
+            "table": str(path), "rows": len(table),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "command": "test", "commit": "0" * 40, "dirty": False,
+            "scheme": "time-forward", "folds": folds}), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def prior_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "ARTIFACT_ROOTS", (G.ROOT, tmp_path))
+    return tmp_path
+
+
+def _with_prior(prep, path, shift=0.0, **kw):
     cand = match_candidate(prep, gain=True)
-    have = dict(zip(table["match_id"], table["p"]))
-    cand.predict = PriorModel(cand.predict, **kw, table=have)
+    t = pd.read_csv(path)
+    have = dict(zip(t["match_id"].astype(str), t["p"]))
+    cand.predict = PriorModel(cand.predict, **kw, table=have, shift=shift)
     cand.fit = lambda x, labels: PriorModel(fit_score(x, labels, gain=True), **kw,  # noqa: E731
-                                            table=have)
-    preds = cand.predictions.copy()
-    first = preds["round_no"] == 0
-    preds.loc[first, "p"] = preds.loc[first, "match_id"].map(have)
-    cand.predictions = preds
-    cand.prior = {"table": table, "scheme": "time-forward"}
+                                            table=have, shift=shift)
+    cand.predictions = pd.concat([cand.predict(G.Inputs(
+        i.rounds, i.events, i.matches.assign(prior_blue=i.matches["match_id"].map(have)),
+        i.states)) for i in (_inputs(prep, sp) for sp in ("val", "test"))])
+    cand.prior = {"table": str(path), "scheme": "time-forward"}
     return cand
 
 
-def test_a_declared_time_forward_prior_is_verified_at_zero_zero(data, prep_a):
-    rng = np.random.default_rng(3)
-    out = run(_with_prior(prep_a, _prior_table(prep_a, rng)), data, prep_a)[1]
+def test_a_declared_time_forward_prior_is_verified_at_zero_zero(data, prep_a, prior_dir):
+    path = write_prior(prior_dir, _prior_table(prep_a, np.random.default_rng(3)))
+    out = run(_with_prior(prep_a, path), data, prep_a)[1]
     for k in ("declared", "antisymmetry", "no_future", "consistency", "refit"):
         assert out[k].status == "PASS", (k, out[k].detail)
+    d = out["declared"].numbers
+    assert d["prior_table_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert d["prior_manifest_sha256"] == hashlib.sha256(
+        G.prior_manifest_path(path).read_bytes()).hexdigest()
+    p = out["primary"]
+    assert "B1 + the declared prior" in p.detail and "gain_over_b1" in p.numbers
 
 
-def test_a_prior_fitted_in_sample_fails(data, prep_a):
-    rng = np.random.default_rng(3)
-    out = run(_with_prior(prep_a, _prior_table(prep_a, rng, in_sample=True)),
-              data, prep_a)[1]
+def test_a_prior_fitted_in_sample_fails(data, prep_a, prior_dir):
+    path = write_prior(prior_dir, _prior_table(prep_a, np.random.default_rng(3),
+                                               in_sample=True))
+    out = run(_with_prior(prep_a, path), data, prep_a)[1]
     assert out["declared"].status == "FAIL" and "in-sample" in out["declared"].detail
 
 
-def test_an_undeclared_prior_keyed_by_match_id_fails_and_says_so(data, prep_a):
-    rng = np.random.default_rng(3)
-    cand = _with_prior(prep_a, _prior_table(prep_a, rng), prior_from_inputs=False)
+@pytest.mark.parametrize("damage, says", [
+    ("missing", "prior missing for"),
+    ("outside", "not strictly inside (0, 1)"),
+    ("duplicate", "more than one prior row"),
+    ("no manifest", "manifest prior.manifest.json missing"),
+    ("tampered", "does not match its manifest"),
+    ("in memory", "must be a file"),
+])
+def test_a_prior_table_must_be_whole_in_range_and_match_its_manifest(
+        data, prep_a, prior_dir, damage, says):
+    t = _prior_table(prep_a, np.random.default_rng(3))
+    val = set(prep_a.states["val"]["match_id"])
+    if damage == "missing":
+        t = t[~t["match_id"].isin(sorted(val)[:5])]
+    elif damage == "outside":
+        t.loc[t["match_id"].isin(sorted(val)[:3]), "p"] = 1.0
+    elif damage == "duplicate":
+        t = pd.concat([t, t[t["match_id"] == sorted(val)[0]]])
+    path = write_prior(prior_dir, t, manifest=damage != "no manifest")
+    cand = _with_prior(prep_a, path)
+    if damage == "tampered":
+        path.write_text(path.read_text(encoding="utf-8") + "extra,0.5,0\n", encoding="utf-8")
+    if damage == "in memory":
+        cand.prior = {"table": t, "scheme": "time-forward"}
+    out = run(cand, data, prep_a)[1]
+    d = out["declared"]
+    assert d.status == "FAIL" and says in d.detail, d.detail
+
+
+def test_the_prediction_at_zero_zero_must_be_the_prior(data, prep_a, prior_dir):
+    path = write_prior(prior_dir, _prior_table(prep_a, np.random.default_rng(3)))
+    d = run(_with_prior(prep_a, path, shift=0.01), data, prep_a)[1]["declared"]
+    assert d.status == "FAIL" and "differs from the declared prior" in d.detail, d.detail
+
+
+def test_an_undeclared_prior_keyed_by_match_id_fails_and_says_so(data, prep_a, prior_dir):
+    path = write_prior(prior_dir, _prior_table(prep_a, np.random.default_rng(3)))
+    cand = _with_prior(prep_a, path, prior_from_inputs=False)
     cand.prior = None
     out = run(cand, data, prep_a)[1]
     d = out["declared"]
     assert d.status == "FAIL" and "keyed by match id" in d.detail, d.detail
     assert "calendar" not in d.detail
     assert out["consistency"].status == "FAIL"
+
+
+def test_a_declared_prior_joined_from_the_model_s_own_copy_is_told_to_read_prior_blue(
+        data, prep_a, prior_dir):
+    """Declared, but the model joins its own copy by match id instead of
+    reading matches.prior_blue: the message says exactly that."""
+    path = write_prior(prior_dir, _prior_table(prep_a, np.random.default_rng(3)))
+    d = run(_with_prior(prep_a, path, prior_from_inputs=False), data, prep_a)[1]["declared"]
+    assert d.status == "FAIL" and "matches.prior_blue" in d.detail, d.detail
+    assert "not join its own copy" in d.detail and "declare it" not in d.detail
 
 
 class CalendarOpening:
@@ -689,13 +786,83 @@ def test_an_opening_that_reads_the_calendar_is_told_so_not_told_to_declare_an_id
     assert "keyed by match id" not in d.detail
 
 
-def test_an_informative_opening_prediction_fails_the_pre_match_ceiling(data, prep_a):
-    rng = np.random.default_rng(3)
-    out = run(_with_prior(prep_a, _prior_table(prep_a, rng, informative=0.6)),
-              data, prep_a)[1]
+def test_an_informative_opening_prediction_fails_the_pre_match_ceiling(data, prep_a, prior_dir):
+    path = write_prior(prior_dir, _prior_table(prep_a, np.random.default_rng(3), c=0.3))
+    out = run(_with_prior(prep_a, path), data, prep_a)[1]
     assert out["declared"].status == "PASS", out["declared"].detail
     assert out["opening"].status == "FAIL", out["opening"].detail
-    assert out["opening"].numbers["auc_opening"] > G.OPENING_AUC_MAX
+    assert out["opening"].numbers["auc_opening"] >= G.OPENING_AUC_MAX
+    assert G.OPENING_AUC_MAX == 0.58
+
+
+class PriorStack:
+    """B1 and the declared prior, combined the way the gate's prior
+    baseline is (a logistic on their logits, no intercept), with the prior
+    itself at 0-0. It adds nothing to B1 + prior."""
+
+    def __init__(self, table, beta):
+        self.table, self.beta = table, beta
+
+    def __call__(self, x):
+        f = _blue_view(x)
+        pr = f["match_id"].map(dict(zip(x.matches["match_id"].astype(str),
+                                        x.matches["prior_blue"]))).to_numpy(float)
+        b = self.table.predict(*_score_args(f))
+        p = _sig(np.column_stack([_logit(b), _logit(pr)]) @ self.beta)
+        p = np.where(f["round_no"].to_numpy() == 0, pr, p)
+        return f[["match_id", "round_no"]].assign(p=p)
+
+
+def fit_prior_stack(x, labels):
+    f = _blue_view(x)
+    y = f["match_id"].map(dict(zip(labels["match_id"].astype(str), labels["y"]))
+                          ).to_numpy(float)
+    t = bl.ScoreTable().fit(*_score_args(f), y)
+    pr = f["match_id"].map(dict(zip(x.matches["match_id"].astype(str),
+                                    x.matches["prior_blue"]))).to_numpy(float)
+    X = np.column_stack([_logit(t.predict(*_score_args(f))), _logit(pr)])
+    return PriorStack(t, _offset_logit(np.zeros(len(y)), X, y))
+
+
+@pytest.mark.parametrize("c", [0.03, 0.2])
+def test_a_match_model_is_judged_against_b1_plus_its_declared_prior(data, prep_a, prior_dir, c):
+    """B1 with a prior and nothing else: its gain over plain B1 is the
+    prior's, so against the gate's B1 + prior baseline it gains about
+    nothing and fails the primary test. c = 0.03: an honest, weak prior
+    (opening AUC under the 0.58 ceiling). c = 0.2: a prior strong enough to
+    show its skill clearly over plain B1 (it also fails the opening
+    ceiling, which is not what this case is about)."""
+    path = write_prior(prior_dir, _prior_table(prep_a, np.random.default_rng(3), c=c))
+    t = pd.read_csv(path)
+    have = dict(zip(t["match_id"].astype(str), t["p"]))
+    x_tr, lab = _inputs(prep_a, "train"), _labels(prep_a)
+    x_tr = G.Inputs(x_tr.rounds, x_tr.events,
+                    x_tr.matches.assign(prior_blue=x_tr.matches["match_id"].map(have)),
+                    x_tr.states)
+    model = fit_prior_stack(x_tr, lab)
+    preds = []
+    for sp in ("val", "test"):
+        i = _inputs(prep_a, sp)
+        preds.append(model(G.Inputs(i.rounds, i.events, i.matches.assign(
+            prior_blue=i.matches["match_id"].map(have)), i.states)))
+    cand = G.Candidate("match", "B1 + prior", pd.concat(preds), predict=model,
+                       fit=fit_prior_stack, train_match_ids=sorted(set(lab["match_id"])),
+                       train_end=B.train_end,
+                       prior={"table": str(path), "scheme": "time-forward"})
+    res, out = run(cand, data, prep_a)
+    p = out["primary"]
+    assert p.status == "FAIL" and res.verdict == "FAIL", p.detail
+    assert p.numbers["gain"] <= 2 * p.numbers["se"], p.numbers
+    for k in ("declared", "consistency", "no_future", "antisymmetry", "refit"):
+        assert out[k].ok, (k, out[k].detail)
+    if c < 0.1:
+        # an honest prior: no better and no worse than the gate's own stack
+        assert abs(p.numbers["gain"]) <= 2 * p.numbers["se"], p.numbers
+        assert out["opening"].ok, out["opening"].detail
+        assert out["opening"].numbers["auc_opening"] < G.OPENING_AUC_MAX
+    else:
+        assert abs(p.numbers["gain"]) < 0.1 * p.numbers["gain_over_b1"], p.numbers
+        assert p.numbers["gain_over_b1"] > 4 * p.numbers["se"], "the prior's own skill"
 
 
 def test_a_miscalibrated_candidate_fails_calibration(data, prep_a):
@@ -889,8 +1056,7 @@ def test_a_round_model_whose_opening_is_keyed_by_match_id_fails_the_opening_chec
 
 def test_a_round_model_cannot_declare_a_prior(data, prep_b):
     cand = round_candidate(prep_b)
-    cand.prior = {"table": pd.DataFrame({"match_id": ["x"], "p": [0.5],
-                                         "fitted_through": [0]}), "scheme": "time-forward"}
+    cand.prior = {"table": "prior.csv", "scheme": "time-forward"}
     d = run(cand, data, prep_b)[1]["declared"]
     assert d.status == "FAIL" and "match models only" in d.detail
 
@@ -950,6 +1116,12 @@ def test_the_doc_quotes_the_simulated_rates():
 
 
 REAL_LEDGER = G.LEDGER          # read at import, before any fixture patches it
+# The gate's own candidate folder (beside gate.py), where the known answers live.
+KA_DIR = pathlib.Path(G.__file__).resolve().parent / "candidates"
+
+
+def _key(path) -> str:
+    return pathlib.Path(path).resolve().relative_to(ROOT).as_posix()
 
 
 def _cli():
@@ -1177,11 +1349,616 @@ def test_development_data_cannot_be_loaded_or_judged_without_a_ledger_line(data,
         G.judge(match_candidate(prep_a), real, prepared=prep_a)
     with pytest.raises(G.GateRefused):
         G.baseline_report(real, "match")
+    with pytest.raises(G.GateRefused):
+        G.prepare("match", real)
     # A token from start_run (a ledger line) unlocks judging such data.
     tok = G.start_run(["test"], "match")
     real.token = tok
     assert G.judge(match_candidate(prep_a, gain=True), real, prepared=prep_a,
                    report_draws=20).verdict == "PASS"
+
+
+def test_one_token_opens_one_judgement_and_judge_writes_its_verdict(
+        data, prep_a, private_ledger):
+    """In review one token gave three judgements and one ledger line. Now
+    judge consumes the token and writes the verdict line itself; the token
+    then opens nothing, not even a reload."""
+    tok = G.start_run(["test"], "match")
+    real = G.DevData(data.index, data.rounds, data.events, data.frames,
+                     origin="development", token=tok)
+    res = G.judge(match_candidate(prep_a, "first"), real, prepared=prep_a,
+                  report_draws=5, digest="abc")
+    lines = _ledger(private_ledger)
+    assert [e["event"] for e in lines] == ["started", "verdict"]
+    v = lines[-1]
+    assert v["run_id"] == tok.run_id and v["verdict"] == res.verdict == "FAIL"
+    assert v["candidate"] == "first" and v["candidate_sha256"] == "abc"
+    assert v["model_kind"] == "match" and "seconds" in v["resources"]
+    assert res.ledger["attempt"] == tok.attempt
+    for again in (lambda: G.judge(match_candidate(prep_a, gain=True), real, prepared=prep_a),
+                  lambda: G.prepare("match", real),
+                  lambda: G.load_development(tok, "match"),
+                  lambda: G.finish_run(tok, {"verdict": "PASS"})):
+        with pytest.raises(G.GateRefused):
+            again()
+    assert len(_verdicts(private_ledger)) == 1
+
+
+def test_a_judgement_that_raises_on_development_data_still_leaves_its_verdict(
+        data, prep_a, private_ledger, monkeypatch):
+    tok = G.start_run(["test"], "match")
+    real = G.DevData(data.index, data.rounds, data.events, data.frames,
+                     origin="development", token=tok)
+
+    def boom(*a, **k):
+        raise MemoryError("out of memory while reporting")
+    monkeypatch.setattr(G, "_report", boom)
+    with pytest.raises(MemoryError):
+        G.judge(match_candidate(prep_a, gain=True), real, prepared=prep_a)
+    (v,) = _verdicts(private_ledger)
+    assert v["verdict"] == "ERROR" and "MemoryError" in v["error"]
+    assert G.run_state(tok) == "finished"
+
+
+def test_data_that_looks_real_needs_a_token_even_when_marked_synthetic(data, monkeypatch):
+    """A DevData put together by hand from split.load is marked synthetic by
+    default; data the size of the extraction, or with Riot match ids, is
+    refused without a token."""
+    monkeypatch.setattr(G, "REAL_DATA_MIN_MATCHES", 100)
+    with pytest.raises(G.GateRefused, match="looks like development data"):
+        G.prepare("match", data)
+    with pytest.raises(G.GateRefused):
+        G.judge(G.Candidate("match", "x", None), data)
+    with pytest.raises(G.GateRefused):
+        G.baseline_report(data, "match")
+    prep = G._prepare("match", data)
+    with pytest.raises(G.GateRefused, match="prepared tables look like development"):
+        G.judge(G.Candidate("match", "x", None), synth(seed=2, per_day={
+            "train": 1, "val": 1, "test": 1}), prepared=prep)
+    monkeypatch.setattr(G, "REAL_DATA_MIN_MATCHES", 20_000)
+    uuid = pd.DataFrame({"match_id": ["0f8fad5b-d9cb-469f-a165-70867728950e"]})
+    assert G._looks_real(uuid) and not G._looks_real(data.index)
+
+
+def test_abbreviated_or_repeated_arguments_are_refused_before_any_judgement(
+        private_ledger, monkeypatch, printed):
+    """In review `--k round --cand x.py` was ledgered as an unknown kind but
+    judged as a round model. Now nothing is abbreviated, and the ledger kind
+    and candidate come from the parsed arguments."""
+    cli, _ = printed
+
+    def never(*a, **k):
+        raise AssertionError("judged")
+    monkeypatch.setattr(G, "load_candidate", never)
+    monkeypatch.setattr(G, "judge", never)
+    assert cli.main(["--k", "round", "--cand", "x.py"]) == 2
+    assert cli.main(["--kind", "match", "--kind", "round", "--candidate", "x.py"]) == 2
+    assert cli.main(["--kind=round", "--candidate", "a.py", "--candidate", "b.py"]) == 2
+    v = _verdicts(private_ledger)
+    assert [x["verdict"] for x in v] == ["ERROR"] * 3
+    assert "unrecognized arguments" in v[0]["error"] or "required" in v[0]["error"]
+    assert "parse as" in v[1]["error"] and "parse as" in v[2]["error"]
+    started = [e for e in _ledger(private_ledger) if e["event"] == "started"]
+    assert started[0]["kind"] is None and started[1]["kind"] == "round"
+
+
+def test_the_disguise_keeps_the_order_of_match_ids_and_still_breaks_lookups():
+    rng = np.random.default_rng(0)
+    ids = [f"m{i:04d}" for i in rng.permutation(500)]
+    d = G._Disguise.make(ids, np.random.default_rng(1))
+    new = [d.ids[m] for m in ids]
+    assert np.array_equal(np.argsort(ids, kind="stable"), np.argsort(new, kind="stable"))
+    assert not set(new) & set(ids)
+    assert d.shift % (7 * DAY) == 0 and d.shift < 0
+
+
+class SortedBoosting:
+    """A learner whose result depends on row order: it sorts its training
+    rows by match id and fits a bagged gradient-boosted model (one thread,
+    fixed seed). With the old random-id disguise its refit missed by 1.6e-1."""
+
+    def __init__(self, model):
+        self.model = model
+
+    @staticmethod
+    def features(f):
+        econ = (f["blue_remaining"] - f["red_remaining"]).to_numpy(float) / 1000
+        sd = (f["score_blue_before"] - f["score_red_before"]).to_numpy(float)
+        return np.column_stack([econ, sd])
+
+    def __call__(self, x):
+        f = _blue_view(x)
+        p = self.model.predict_proba(self.features(f))[:, 1] if len(f) else np.zeros(0)
+        return f[["match_id", "round_no"]].assign(p=p)
+
+
+def fit_sorted_boosting(x, labels):
+    import lightgbm
+    f = _blue_view(x).sort_values(["match_id", "round_no"], kind="stable")
+    y = f["match_id"].map(dict(zip(labels["match_id"].astype(str), labels["y"]))
+                          ).to_numpy(int)
+    m = lightgbm.LGBMClassifier(n_estimators=40, num_leaves=8, subsample=0.7,
+                                subsample_freq=1, random_state=3, n_jobs=1,
+                                deterministic=True, force_row_wise=True, verbose=-1)
+    return SortedBoosting(m.fit(SortedBoosting.features(f), y))
+
+
+def test_a_learner_that_sorts_by_match_id_reproduces_under_the_disguise(
+        data, prep_a, monkeypatch):
+    pytest.importorskip("lightgbm")
+    x_tr, lab = G.training_inputs(data, "match", sorted(set(prep_a.states["train"]
+                                                            ["match_id"])))
+    model = fit_sorted_boosting(x_tr, lab)
+    preds = pd.concat([model(_inputs(prep_a, sp)) for sp in ("val", "test")])
+    cand = G.Candidate("match", "sorted boosting", preds, predict=model,
+                       fit=fit_sorted_boosting, train_match_ids=sorted(set(lab["match_id"])),
+                       train_end=B.train_end)
+    out = run(cand, data, prep_a)[1]
+    assert out["refit"].status == "PASS", out["refit"].detail
+    # The builder's own check gives the same answer as the gate.
+    xd, ld = G.disguise(x_tr, lab, seed=5)
+    v = _inputs(prep_a, "val")
+    assert np.array_equal(fit_sorted_boosting(xd, ld)(v)["p"].to_numpy(), model(v)["p"].to_numpy())
+    # Under a disguise that shuffles the id order, the same learner misses.
+    real_make = G._Disguise.make.__func__
+
+    def unordered(cls, all_ids, rng, shift=None):
+        d = real_make(cls, all_ids, rng, shift)
+        keys = list(d.ids)
+        vals = list(d.ids.values())
+        np.random.default_rng(0).shuffle(vals)
+        return cls(dict(zip(keys, vals)), d.shift)
+    monkeypatch.setattr(G._Disguise, "make", classmethod(unordered))
+    assert run(cand, data, prep_a)[1]["refit"].status == "FAIL"
+
+
+def test_training_ids_the_gate_cannot_hand_to_fit_are_named_not_dropped():
+    """Ineligible matches among the declared training ids: the slice check
+    names them, and the refit, which used to drop them silently, fails
+    naming them too."""
+    d = synth(seed=1, per_day={"train": 4, "val": 6, "test": 2})
+    bad = d.index["match_id"][d.index["match_id"].str.startswith("train")].iloc[:2].tolist()
+    d.index.loc[d.index["match_id"].isin(bad), "eligible"] = False
+    prep = G.prepare("round", d)
+    ids = sorted(set(prep.index.loc[prep.index["split"] == "train", "match_id"]))
+    with pytest.raises(G.CandidateError, match="not eligible") as e:
+        G.training_inputs(d, "round", ids)
+    assert all(b in str(e.value) for b in bad)
+    preds = pd.concat([prep.states[sp][["match_id", "round_no", "t_ms"]]
+                       .assign(p=prep.base[sp]) for sp in ("val", "test")])
+    cand = G.Candidate("round", "c", preds, fit=lambda x, labels: None,
+                       train_match_ids=ids, train_end=B.train_end)
+    req = {r.name: r for r in G.judge(cand, d, prepared=prep, report_draws=5).requirements}
+    assert req["slice"].status == "FAIL" and "ineligible" in req["slice"].detail
+    assert req["refit"].status == "FAIL"
+    assert all(b in req["refit"].detail for b in bad), req["refit"].detail
+
+
+def test_the_candidate_hash_covers_imported_modules_and_declared_artifacts(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "ARTIFACT_ROOTS", (G.ROOT, tmp_path))
+    cand, src = G.load_candidate(KA_DIR / "known_answer_keyed_leak_match.py")
+    base = _key(KA_DIR / "known_answer_baseline_match.py")
+    assert base in cand.modules and _key(G.__file__) in cand.modules
+    h0 = G.candidate_digest(cand, src)
+    cand.modules = {**cand.modules,
+                    base: "changed"}
+    assert G.candidate_digest(cand, src) != h0
+    art = tmp_path / "weights.bin"
+    art.write_bytes(b"one")
+    cand.artifacts = [art]
+    h1 = G.candidate_digest(cand, src)
+    art.write_bytes(b"two")
+    assert G.candidate_digest(cand, src) != h1
+
+
+def test_a_round_model_is_cut_after_every_state_of_every_sampled_round(data, prep_b):
+    """A leak in one round of each match (round 5's result, read in round
+    5): with every round cut it is caught whatever the sample."""
+    cand = round_candidate(prep_b, "one-round leak")
+    inner = cand.predict
+
+    def leaky(x):
+        out = inner(x)
+        r = x.rounds[x.rounds["round_no"] == 5][["match_id", "attacker", "post_winner"]]
+        won = dict(zip(r["match_id"].astype(str), r["post_winner"] == r["attacker"]))
+        w = out["match_id"].astype(str).map(won)
+        hit = (out["round_no"].to_numpy() == 5) & w.notna().to_numpy()
+        out["p"] = np.where(hit, np.where(w.fillna(False).to_numpy(bool), 0.7, 0.3),
+                            out["p"].to_numpy())
+        return out
+    cand.predict = leaky
+    cand.predictions = pd.concat([leaky(_inputs(prep_b, sp)) for sp in ("val", "test")])
+    nf = run(cand, data, prep_b, check_seed=1)[1]["no_future"]
+    assert nf.status == "FAIL", nf.detail
+    assert "every state of every round" in nf.detail
+    assert nf.numbers["truncations"] >= G.CHECK_MATCHES["round"] * 13
+
+
+# --------------------------------------------------------------------------
+# Known answers: the gate's own baseline, and a planted keyed leak
+
+
+def _known(name):
+    return G.load_candidate(KA_DIR / f"{name}.py")[0]
+
+
+@pytest.fixture(scope="module")
+def small():
+    return synth(seed=4, per_day={"train": 8, "val": 16, "test": 2})
+
+
+@pytest.mark.parametrize("kind", G.KINDS)
+def test_the_baseline_as_a_candidate_fails_only_the_primary_test(small, kind, monkeypatch):
+    monkeypatch.setitem(G.CHECK_MATCHES, "round", 3)
+    res = G.judge(_known(f"known_answer_baseline_{kind}"), small, check_seed=2,
+                  report_draws=5)
+    out = {r.name: r for r in res.requirements}
+    assert out["primary"].status == "FAIL" and abs(out["primary"].numbers["gain"]) < 1e-9
+    assert all(r.ok for n, r in out.items() if n != "primary"), statuses(out)
+
+
+@pytest.fixture(scope="module")
+def surrendered():
+    return synth(seed=6, per_day={"train": 8, "val": 16, "test": 2}, surrender_every=3)
+
+
+def _phantom_keys(data, valid_only=False):
+    r = data.rounds
+    m = ~r["post_played"].astype(bool)
+    if valid_only:
+        m &= r["post_state_valid"].astype(bool)
+    return set(zip(r.loc[m, "match_id"].astype(str), r.loc[m, "round_no"].astype(int)))
+
+
+def test_phantom_rounds_are_removed_from_the_gate_tables_and_counted(surrendered):
+    prep = G.prepare("match", surrendered)
+    assert prep.rounds["post_played"].astype(bool).all()
+    surr = _phantom_keys(surrendered, valid_only=True)
+    assert len(surr) == 24 * 5 + 30 * 3 + 3 * 1, "one surrender state per surrendered match"
+    for sp, st in prep.states.items():
+        keys = set(zip(G.bl._obj(st["match_id"]), st["round_no"].astype(int)))
+        assert not keys & surr, sp
+    assert prep.removed["states"] == {"train": 90, "val": 120, "test": 3}
+    assert sum(prep.removed["rounds"].values()) == 2 * len(surr)
+    res = G.judge(_known("known_answer_baseline_match"), surrendered, check_seed=2,
+                  report_draws=5)
+    out = {r.name: r for r in res.requirements}
+    s = out["surrender"]
+    assert s.status == "INFO" and s.numbers["states"]["val"] == 120, s.detail
+    assert "val 120 states / 240 rounds" in s.detail
+    assert out["primary"].status == "FAIL" and abs(out["primary"].numbers["gain"]) < 1e-9
+    # The opening AUC is the fixture's (B1's 0-0 table takes a few values near
+    # 0.5, reordered by the surrendered outcomes), not the gate's.
+    assert all(r.ok for k, r in out.items() if k not in ("primary", "opening")), \
+        statuses(out)
+
+
+def test_the_surrender_leak_finds_nothing_to_read(surrendered):
+    """Its key (a state's own round with no buy) is gone: it is the baseline."""
+    res = G.judge(_known("known_answer_surrender_leak_match"), surrendered, check_seed=2,
+                  report_draws=5)
+    out = {r.name: r for r in res.requirements}
+    assert out["primary"].status == "FAIL" and out["primary"].numbers["gain"] == 0, \
+        out["primary"].detail
+    assert all(r.ok for k, r in out.items() if k not in ("primary", "opening")), \
+        statuses(out)
+
+
+def _identity_disguise(monkeypatch):
+    """Every disguise keeps ids and times, so what a candidate is handed can be
+    compared row by row with the source tables."""
+    monkeypatch.setattr(G._Disguise, "make",
+                        classmethod(lambda cls, all_ids, rng, shift=None: cls(None, 0)))
+
+
+def _row_identity_probe(data, kind):
+    """A recorder for every input a candidate gets: the (match, round) rows of
+    its rounds and events must be played rounds of the source data, and, for
+    each match it holds, every played round up to the last one it holds (no
+    played row lost, no phantom row added)."""
+    r = data.rounds
+    played = set(zip(r.loc[r["post_played"].astype(bool), "match_id"].astype(str),
+                     r.loc[r["post_played"].astype(bool), "round_no"].astype(int)))
+    by_match: dict = {}
+    for m, rn in played:
+        by_match.setdefault(m, set()).add(rn)
+    bad, calls = [], {"fit": 0, "predict": 0}
+
+    def check(x, what):
+        calls[what] += 1
+        got = set(zip(G.bl._obj(x.rounds["match_id"]), x.rounds["round_no"].astype(int)))
+        if got - played:
+            bad.append((what, "unplayed rounds", sorted(got - played)[:3]))
+        last: dict = {}
+        for m, rn in got:
+            last[m] = max(rn, last.get(m, -1))
+        want = {(m, rn) for m, top in last.items() for rn in by_match.get(m, ()) if rn <= top}
+        if want - got:
+            bad.append((what, "played rounds missing", sorted(want - got)[:3]))
+        if len(x.events) and "round_no" in x.events:
+            ev = set(zip(G.bl._obj(x.events["match_id"]), x.events["round_no"].astype(int)))
+            if ev - played:
+                bad.append((what, "events of unplayed rounds", sorted(ev - played)[:3]))
+        st = set(zip(G.bl._obj(x.states["match_id"]), x.states["round_no"].astype(int)))
+        if st - played:
+            bad.append((what, "states on unplayed rounds", sorted(st - played)[:3]))
+        if set(x.states.columns) != set(G.KEYS[kind]):
+            bad.append((what, "state columns", list(x.states.columns)))
+
+    def wrap(fit):
+        def f(x, lab):
+            check(x, "fit")
+            model = fit(x, lab)
+
+            def predict(x):
+                check(x, "predict")
+                return model(x)
+            return predict
+        return f
+    return check, wrap, bad, calls
+
+
+def test_no_phantom_row_reaches_a_candidate_in_fit_predict_cuts_or_refit(
+        surrendered, monkeypatch):
+    """Row identity, not counts, in every call the candidate gets (fit, the
+    file's predict, consistency, the no-future and opening cuts, the refits);
+    the gate catches what a candidate raises, so problems are recorded."""
+    _identity_disguise(monkeypatch)
+    check, wrap, bad, calls = _row_identity_probe(surrendered, "match")
+    cand = _known("known_answer_baseline_match")
+    cand = dataclasses.replace(cand, fit=wrap(cand.fit))
+    monkeypatch.setitem(G.CHECK_MATCHES, "match", 4)
+    res = G.judge(cand, surrendered, check_seed=2, report_draws=5)
+    assert not bad, bad[:5]
+    assert calls["fit"] >= 3 and calls["predict"] >= 10, calls
+    out = {r.name: r for r in res.requirements}
+    assert out["refit"].ok and out["consistency"].ok and out["no_future"].ok
+    # training_inputs, the builders' copy of what fit gets, removes them too.
+    ids = sorted(m for m in G.bl._obj(surrendered.index["match_id"]) if m.startswith("train"))
+    x, _ = G.training_inputs(surrendered, "match", ids)
+    check(x, "fit")
+    assert not bad, bad[:5]
+    r = surrendered.rounds
+    exp = r[r["post_played"].astype(bool) & r["match_id"].astype(str).str.startswith("train")]
+    assert len(x.rounds) == len(exp), "the one-line filter reproduces the training rounds"
+
+
+def test_no_phantom_row_or_event_reaches_a_round_candidate(surrendered, monkeypatch):
+    """Round models get the same removal (review, E2: 540 of 964 unplayed rows
+    reached a round candidate before it)."""
+    ev = surrendered.events
+    gone = _phantom_keys(surrendered)
+    assert set(zip(ev["match_id"].astype(str), ev["round_no"].astype(int))) & gone, \
+        "precondition: the fixture has events on phantom rounds"
+    prep = G.prepare("round", surrendered)
+    assert prep.rounds["post_played"].astype(bool).all()
+    pe = prep.events
+    assert not set(zip(G.bl._obj(pe["match_id"]), pe["round_no"].astype(int))) & gone
+    _identity_disguise(monkeypatch)
+    check, wrap, bad, calls = _row_identity_probe(surrendered, "round")
+    base = round_candidate(prep, "probe")
+    inner = base.predict
+
+    def predict(x):
+        check(x, "predict")
+        return inner(x)
+    cand = G.Candidate("round", "probe", base.predictions, predict=predict,
+                       fit=wrap(base.fit), train_match_ids=base.train_match_ids,
+                       train_end=base.train_end)
+    monkeypatch.setitem(G.CHECK_MATCHES, "round", 2)
+    res = G.judge(cand, surrendered, prepared=prep, check_seed=3, report_draws=5)
+    assert not bad, bad[:5]
+    assert calls["fit"] >= 2 and calls["predict"] >= 5, calls
+    out = {r.name: r for r in res.requirements}
+    assert out["surrender"].status == "INFO" and "no state is removed" in out["surrender"].detail
+    x, _ = G.training_inputs(surrendered, "round", list(base.train_match_ids))
+    check(x, "fit")
+    assert not bad, bad[:5]
+
+
+def test_phantom_events_are_removed_with_their_rounds(surrendered):
+    ev = surrendered.events
+    gone = _phantom_keys(surrendered)
+    n_ph = int(pd.Series(list(zip(ev["match_id"].astype(str),
+                                  ev["round_no"].astype(int)))).isin(gone).sum())
+    assert n_ph > 0
+    for kind in G.KINDS:
+        prep = G.prepare(kind, surrendered)
+        if not len(prep.events):
+            continue
+        pe = prep.events
+        keys = set(zip(G.bl._obj(pe["match_id"]), pe["round_no"].astype(int)))
+        assert not keys & gone, kind
+        assert len(pe) == len(ev) - n_ph - int((~ev["match_id"].astype(str).isin(
+            set(G.bl._obj(prep.index.loc[prep.index["eligible"].astype(bool), "match_id"]))
+        )).sum()), kind
+
+
+def test_prediction_rows_for_removed_states_are_ignored(surrendered):
+    prep = G.prepare("match", surrendered)
+    keys = G.KEYS["match"]
+    extra = pd.DataFrame(sorted(_phantom_keys(surrendered, valid_only=True)), columns=keys)
+    rows = pd.concat([prep.states["val"][keys], prep.states["test"][keys],
+                      extra.astype({"round_no": np.int64})], ignore_index=True)
+    cand = G.Candidate("match", "flat", rows.assign(p=0.5),
+                       predict=lambda x: x.states[keys].assign(p=0.5))
+    out = {r.name: r for r in G.judge(cand, surrendered, prepared=prep,
+                                      report_draws=5).requirements}
+    assert out["predictions"].status == "PASS", out["predictions"].detail
+
+
+def test_disguise_renames_unused_categories(data):
+    """training_inputs on split.load-style data gives match_id as a categorical
+    over every development id; disguise must rename those it does not use."""
+    allids = sorted(set(G.bl._obj(data.index["match_id"])))
+    cat = pd.CategoricalDtype(allids + ["zz-not-a-match"])
+    rounds = data.rounds.assign(match_id=data.rounds["match_id"].astype(str).astype(cat))
+    d2 = G.DevData(data.index, rounds, data.events, data.frames, origin="synthetic",
+                   dtypes={"rounds": dict(rounds.dtypes), "events": dict(data.events.dtypes)})
+    ids = sorted(m for m in allids if m.startswith("train"))[:20]
+    x, lab = G.training_inputs(d2, "match", ids)
+    assert isinstance(x.rounds["match_id"].dtype, pd.CategoricalDtype)
+    assert len(x.rounds["match_id"].cat.categories) > len(set(x.rounds["match_id"]))
+    xd, ld = G.disguise(x, lab, seed=1)
+    old_new = dict(zip(G.bl._obj(x.states["match_id"]), G.bl._obj(xd.states["match_id"])))
+    got = dict(zip(G.bl._obj(x.rounds["match_id"]), G.bl._obj(xd.rounds["match_id"])))
+    assert got == {k: old_new[k] for k in got} and not set(got) & set(got.values())
+    assert set(G.bl._obj(ld["match_id"])) <= set(old_new.values())
+
+
+@pytest.mark.parametrize("kind", G.KINDS)
+def test_the_planted_keyed_leak_fails(small, kind, monkeypatch):
+    monkeypatch.setitem(G.CHECK_MATCHES, "round", 3)
+    res = G.judge(_known(f"known_answer_keyed_leak_{kind}"), small, check_seed=2,
+                  report_draws=5)
+    out = {r.name: r for r in res.requirements}
+    assert res.verdict == "FAIL" and out["no_future"].status == "FAIL", statuses(out)
+    assert out["consistency"].ok and out["refit"].ok, "only the fresh-id cuts see it"
+
+
+def test_a_fit_that_ignores_its_inputs_fails_the_half_refit(small):
+    """The frozen known answer: the refit reproduces the file (the model never
+    changes), the half refit shows the predictions do not move."""
+    res = G.judge(_known("known_answer_frozen_fit_match"), small, check_seed=2,
+                  report_draws=5)
+    out = {r.name: r for r in res.requirements}
+    assert res.verdict == "FAIL"
+    h = out["half_refit"]
+    assert h.status == "FAIL" and h.numbers["moved_share"] == 0.0, h.detail
+    assert "whatever it is handed" in h.detail
+    assert out["refit"].ok and out["consistency"].ok, statuses(out)
+
+
+class _Frozen:
+    def __init__(self, table):
+        self.table = table
+
+    def __call__(self, x):
+        f = _blue_view(x)
+        p = self.table.predict(*_score_args(f))
+        return f[["match_id", "round_no"]].assign(p=np.clip(p, 1e-6, 1 - 1e-6))
+
+
+def _table_on(x, labels, k=2.0):
+    f = _blue_view(x)
+    y = f["match_id"].map(dict(zip(labels["match_id"].astype(str), labels["y"]))).to_numpy(float)
+    return bl.ScoreTable(k_cell=k, k_map=k).fit(*_score_args(f), y)
+
+
+def test_a_model_fitted_on_validation_and_frozen_in_fit_fails(data, prep_a):
+    """Review, E1: a table fitted on validation outcomes, returned by a fit
+    that ignores its inputs, passed every deciding rule (primary at 3.9 SE).
+    The same table class fitted honestly on train clears the half refit."""
+    train_ids = sorted(set(prep_a.states["train"]["match_id"]))
+
+    def honest_fit(x, labels):
+        return _Frozen(_table_on(x, labels))
+    m_h = honest_fit(_inputs(prep_a, "train"), _labels(prep_a))
+    cand_h = G.Candidate("match", "honest table", pd.concat(
+        [m_h(_inputs(prep_a, sp)) for sp in ("val", "test")]), predict=m_h, fit=honest_fit,
+        train_match_ids=train_ids, train_end=B.train_end)
+    out_h = run(cand_h, data, prep_a)[1]
+    h = out_h["half_refit"]
+    assert h.status == "PASS" and h.numbers["moved_share"] > 0.9, h.detail
+
+    iv = prep_a.index[prep_a.index["split"] == "val"]
+    lab_val = pd.DataFrame({"match_id": iv["match_id"].astype(str),
+                            "y": (iv["winner"] == "Blue").astype(np.int8)})
+    m_v = _Frozen(_table_on(_inputs(prep_a, "val"), lab_val))
+    cand_v = G.Candidate("match", "frozen on validation", pd.concat(
+        [m_v(_inputs(prep_a, sp)) for sp in ("val", "test")]), predict=m_v,
+        fit=lambda x, labels: m_v, train_match_ids=train_ids, train_end=B.train_end)
+    res, out = run(cand_v, data, prep_a)
+    assert res.verdict == "FAIL"
+    assert out["half_refit"].status == "FAIL", out["half_refit"].detail
+    assert out["refit"].ok, "the refit alone cannot see it"
+
+
+def test_the_prior_at_weight_one_is_a_baseline_too(data, prep_a, prior_dir):
+    """Review, E3: a train-era prior reported over-confident (+-0.45 here) and a
+    validation-era one calibrated (+-0.07) make the fitted-weight baseline
+    shrink the validation prior's skill away, so B1 + the prior at weight 1,
+    with no in-match skill, was credited with the prior's skill. Against the
+    weight-1 baseline it has none, and the primary rule must hold against both."""
+    idx = prep_a.index
+    rng = np.random.default_rng(11)
+    won = (idx["winner"] == "Blue").to_numpy()
+    d_true = 0.07
+    up = np.where(won, rng.random(len(idx)) < 0.5 + d_true,
+                  rng.random(len(idx)) < 0.5 - d_true)
+    report = np.where((idx["split"].astype(str) == "train").to_numpy(), 0.45, d_true)
+    start = idx["started_at"].to_numpy()
+    table = pd.DataFrame({"match_id": idx["match_id"].astype(str),
+                          "p": np.where(up, 0.5 + report, 0.5 - report),
+                          "fitted_through": start // WEEK * WEEK - 1})
+    path = write_prior(prior_dir, table)
+    have = dict(zip(table["match_id"], table["p"]))
+
+    class Offset:
+        def __init__(self, t):
+            self.t = t
+
+        def __call__(self, x):
+            f = _blue_view(x)
+            pr = f["match_id"].map(dict(zip(x.matches["match_id"].astype(str),
+                                            x.matches["prior_blue"]))).to_numpy(float)
+            q = _sig(_logit(self.t.predict(*_score_args(f))) + _logit(pr))
+            q = np.where(f["round_no"].to_numpy() == 0, pr, q)
+            return f[["match_id", "round_no"]].assign(p=q)
+
+    def fit(x, labels):
+        f = _blue_view(x)
+        y = f["match_id"].map(dict(zip(labels["match_id"].astype(str), labels["y"]))
+                              ).to_numpy(float)
+        return Offset(bl.ScoreTable().fit(*_score_args(f), y))
+
+    m = fit(_inputs(prep_a, "train"), _labels(prep_a))
+    preds = [m(G.Inputs(i.rounds, i.events, i.matches.assign(
+        prior_blue=i.matches["match_id"].map(have)), i.states))
+        for i in (_inputs(prep_a, sp) for sp in ("val", "test"))]
+    cand = G.Candidate("match", "B1 + prior at weight 1", pd.concat(preds), predict=m,
+                       fit=fit, train_match_ids=sorted(set(prep_a.states["train"]["match_id"])),
+                       train_end=B.train_end,
+                       prior={"table": str(path), "scheme": "time-forward"})
+    res, out = run(cand, data, prep_a)
+    p = out["primary"]
+    n = p.numbers
+    assert p.status == "FAIL" and res.verdict == "FAIL", p.detail
+    assert n["gain_vs_weight_one"] <= 2 * n["se_vs_weight_one"], n
+    # The fitted-weight baseline alone would pass it: the weight-1 one decides.
+    assert n["gain_vs_fitted_weight"] > 2 * n["se_vs_fitted_weight"], n
+    assert n["prior_baseline"]["prior_logit_coef"] < 0.5, "the train-era prior is shrunk"
+    assert out["opening"].ok and out["declared"].ok, statuses(out)
+    assert "weight 1" in p.detail and "must hold against both" in p.detail
+    assert "B1 + the declared prior (fitted weight)" in out["calibration"].detail
+
+
+def test_known_answer_shortcuts_are_refused_outside_smoke_runs(data, prep_a):
+    tok = G.start_run(["test"], "match")
+    real = G.DevData(data.index, data.rounds, data.events, data.frames,
+                     origin="development", token=tok)
+    out = {r.name: r for r in G.judge(_known("known_answer_baseline_match"), real,
+                                      prepared=prep_a, report_draws=5).requirements}
+    assert out["slice"].status == "FAIL" and "smoke runs only" in out["slice"].detail
+    assert out["predictions"].status == "FAIL"
+
+
+def test_the_known_answer_flag_is_ledgered_as_smoke_and_never_an_attempt(
+        small, private_ledger, monkeypatch, printed):
+    cli, _ = printed
+    monkeypatch.setattr(G, "load_development", lambda token, kind, columns=None: small)
+    monkeypatch.setitem(G.CHECK_MATCHES, "match", 3)
+    path = KA_DIR / "known_answer_baseline_match.py"
+    assert cli.main(["--kind", "match", "--known-answer", "--candidate", str(path)]) == 0
+    other = KA_DIR / "some_model.py"            # the name is refused before any import
+    assert cli.main(["--kind", "match", "--known-answer", "--candidate", str(other)]) == 2
+    lines = _ledger(private_ledger)
+    assert [e["kind"] for e in lines if e["event"] == "started"] == [G.SMOKE, G.SMOKE]
+    v = _verdicts(private_ledger)
+    assert v[0]["verdict"] == "FAIL" and v[0]["kind"] == G.SMOKE
+    assert "known_answer_*" in v[1]["error"]
+    assert G.start_run(["x"], "match").attempt == 1
 
 
 def test_candidate_files_and_artifacts_must_live_in_sanctioned_places(
