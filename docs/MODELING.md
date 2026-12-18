@@ -253,6 +253,30 @@ so this is a live risk, not a theoretical one.
 during that match. A player's *current* rank reflects everything since,
 including the match being predicted. Use the stored per-match tier.
 
+*Is the stored tier the rank entering the match, or leaving it?* Measured,
+not assumed (2026-12-17, training slice only, through
+`holdout.open_development`). For up to 4,000 players seen in competitive
+matches starting between 1792000000 and 1792100000, each row's tier was
+paired with the same player's previous row before the training end:
+
+```sql
+SELECT mp.puuid, mp.started_at, mp.tier, mp.won,
+       LAG(mp.tier) OVER (PARTITION BY mp.puuid ORDER BY mp.started_at) AS pt,
+       LAG(mp.won)  OVER (PARTITION BY mp.puuid ORDER BY mp.started_at) AS pw
+FROM match_players mp
+WHERE mp.puuid IN (...) AND mp.started_at < 1793836800   -- TRAIN_END
+```
+
+keeping pairs where both tiers are ranked (> 2) and both results known:
+4,385 pairs. The tier change correlates **r = 0.158 with the previous
+match's result** and **r = -0.007 with the current one's**; among pairs whose
+tier moved, P(up | won the previous match) = 0.86 against 0.48 after a loss.
+A stored tier that already included the current result would show the
+opposite. So `match_players.tier` is the rank *entering* the match, and using
+it is not outcome leakage. It is still a train/serve skew: the live path has
+no tier for the match and substitutes the player's latest stored one, which
+misses the update after their most recent match (docs/MODEL-CHOICE.md).
+
 ### Enforcement
 
 Two mechanical checks in `test/test_leakage.py`, both required to pass:
@@ -330,6 +354,15 @@ tallied results, sides and roles over about 2,700 matches from mixed periods
 and counted the 30,523 matches past the development end by month. Nothing was
 fitted or tuned on either. Epoch-roll validation ignores contamination lines.
 
+**Threat model.** The guards below stop accident and carelessness: a
+developer or an agent writing an ordinary query, loader or tool that would
+otherwise touch holdout rows. They are not a sandbox against someone
+determined to leak holdout data who can run code on the connection. Limits of
+that kind are kept as tested, documented limits rather than fixed at a cost to
+every query. For example, SQLite can evaluate a caller's filter on a child
+table before the development filter, so a query written to raise an error on a
+holdout value reads that value one bit at a time (ledger H18).
+
 **Serving is not evaluation.** Two read-only connections, enforced by
 `test/test_holdout.py`:
 
@@ -338,7 +371,10 @@ fitted or tuned on either. Epoch-roll validation ignores contamination lines.
   norms are built through it, and so are the evaluation tools. It refuses any
   statement containing `WITH`, because a common table expression named like
   one of its views would pass its checks. It also refuses the methods that read
-  below them (`backup`, `serialize`, `blobopen`, `iterdump`).
+  below them (`backup`, `serialize`, `blobopen`, `iterdump`) and registering
+  SQL functions, which would be called with holdout values. Outside a short
+  allow-list, no module opens SQLite itself or calls the `sqlite3` base
+  classes on a connection (tested).
 - `holdout.open_serving` sees everything. It may be called only from
   `valwr/live/`, `valwr/dash/` and the two index builders
   (`tools/build_role_index.py`, `tools/build_perf_index.py`), and never from

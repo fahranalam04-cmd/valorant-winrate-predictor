@@ -436,3 +436,53 @@ def lobby_dominance(conn: sqlite3.Connection, puuid: str, as_of: int,
     n = row["n"] or 0
     return ((row["top"] or 0) / n, n) if n else (0.0, 0)
 
+
+
+@dataclass(frozen=True)
+class LobbySummary:
+    """One stored match's lobby, summarised: what the candidate features
+    compare a player's own past row against.
+
+    Means are over the players with rounds_played > 0; `party_sizes` maps
+    each party id held by two or more players to its size (absent = solo).
+    """
+    acs: float | None
+    kd: float | None             # (kills - deaths) per round
+    adr: float | None
+    party_sizes: dict
+
+
+def lobby_summaries(conn, match_ids, as_of: int) -> dict[str, LobbySummary]:
+    """match_id -> LobbySummary for stored matches started before `as_of`.
+
+    For a player's PAST matches: the lobby of a match that finished before
+    the target is as knowable as the player's own row in it. Matches at or
+    after `as_of` are excluded by the same strict filter as every other read
+    here, so asking about the target match itself returns nothing.
+    """
+    ids = list(dict.fromkeys(match_ids))
+    out: dict[str, LobbySummary] = {}
+    acc: dict[str, list] = {}
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        marks = ",".join("?" * len(part))
+        for r in conn.execute(
+                "SELECT mp.match_id, mp.party_id, mp.score, mp.kills, mp.deaths, "
+                "mp.damage_dealt, mp.rounds_played FROM match_players mp "
+                f"WHERE mp.match_id IN ({marks}) AND mp.started_at < ?",
+                (*part, as_of)):
+            a = acc.setdefault(r["match_id"], [0, 0.0, 0.0, 0.0, {}])
+            if r["party_id"]:
+                a[4][r["party_id"]] = a[4].get(r["party_id"], 0) + 1
+            rounds = r["rounds_played"] or 0
+            if rounds > 0:
+                a[0] += 1
+                a[1] += (r["score"] or 0) / rounds
+                a[2] += ((r["kills"] or 0) - (r["deaths"] or 0)) / rounds
+                a[3] += (r["damage_dealt"] or 0) / rounds
+    for mid, (n, acs, kd, adr, parties) in acc.items():
+        out[mid] = LobbySummary(
+            acs=acs / n if n else None, kd=kd / n if n else None,
+            adr=adr / n if n else None,
+            party_sizes={p: k for p, k in parties.items() if k > 1})
+    return out

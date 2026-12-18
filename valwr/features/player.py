@@ -52,6 +52,12 @@ class PlayerFeatures:
     puuid: str
     values: dict[str, float] = field(default_factory=dict)
     games: int = 0
+    # The history rows the values were computed from, newest first, for the
+    # candidate families (features/candidates.py). Strictly before as_of.
+    history: list = field(default_factory=list, repr=False)
+    # Unshrunk recency-weighted means behind the shrunk values (None with no
+    # data), for the candidate families' depth-binned features.
+    raw: dict = field(default_factory=dict, repr=False)
 
     @property
     def has_history(self) -> bool:
@@ -183,7 +189,11 @@ def build(conn: sqlite3.Connection, puuid: str, as_of: int, map_name: str,
     else:
         f["days_since_last"] = 0.0
 
-    return PlayerFeatures(puuid=puuid, values=f, games=len(history))
+    raw = {"rating": _weighted_mean(ratings, weights),
+           "acs": _weighted_mean(accs, weights),
+           "adr": _weighted_mean(adrs, weights)}
+    return PlayerFeatures(puuid=puuid, values=f, games=len(history),
+                          history=list(history), raw=raw)
 
 
 # The order every downstream matrix relies on. Kept explicit so a reordering

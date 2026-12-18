@@ -314,3 +314,97 @@ def test_experiment_validation_rows_stop_before_the_split_and_holdout():
         ex.assert_validation_rows(sliced[sliced["slice"] == "test"], b.val_end)
     with pytest.raises(holdout.HoldoutViolation):
         ex.assert_validation_rows(extra, holdout.DEVELOPMENT_END + 10)
+
+
+# --- trial runs: a candidate's results never overwrite the shipped ones ----
+
+def test_a_trial_run_writes_only_where_it_is_told(env, monkeypatch):
+    """A run with --feature-set, --matrix or --reports is a trial: it must
+    name a --models-dir that is not the shipped models directory, or it is
+    refused before anything is written. --reports alone once redirected
+    results.json while the bundle still overwrote the shipped model."""
+    import joblib
+
+    from valwr.model import report
+
+    def no_readme(argv=None):
+        raise AssertionError("a trial run regenerated the README")
+
+    monkeypatch.setattr(report, "main", no_readme)
+    shipped = env["tmp"] / "models" / "model.joblib"     # MODELS_PATH here
+    shipped.parent.mkdir()
+    shipped.write_bytes(b"the shipped model")
+    trial = env["tmp"] / "trial"
+    trial.mkdir()
+    matrix = trial / "m.parquet"
+
+    shipped_matrix = env["db"].parent / "features.parquet"
+    for args in (("--rebuild", "--matrix", str(matrix)),
+                 ("--rebuild", "--reports", str(trial / "reports")),
+                 ("--rebuild", "--feature-set", "v1+rank"),
+                 ("--rebuild", "--matrix", str(matrix),
+                  "--models-dir", str(env["tmp"] / "models")),
+                 # a trial may not (re)write the shipped matrix either
+                 ("--rebuild", "--models-dir", str(trial / "models"))):
+        assert run_train(env, monkeypatch, synthetic(), args=args) == 2, args
+    assert shipped.read_bytes() == b"the shipped model"
+    assert not matrix.exists() and not shipped_matrix.exists()
+    assert not (env["tmp"] / "reports").exists()
+    assert not (trial / "models").exists()
+
+    assert run_train(env, monkeypatch, synthetic(), args=(
+        "--rebuild", "--matrix", str(matrix),
+        "--models-dir", str(trial / "models"))) == 0
+    assert shipped.read_bytes() == b"the shipped model"
+    assert (trial / "models" / "reports" / "results.json").exists()
+    assert not (env["tmp"] / "reports").exists()
+    assert not shipped_matrix.exists()
+    meta = fb.read_matrix_meta(matrix)
+    assert meta["feature_set"] == "v1" and meta["code_digest"] == fb.code_digest()
+    bundle = joblib.load(trial / "models" / "model.joblib")
+    assert bundle["feature_set"] == "v1" and not bundle["code_drift_allowed"]
+    assert fb.expect_for_bundle(bundle)["feature_set"] == "v1"
+
+    # The same matrix read as another feature set is refused, writing nothing.
+    (trial / "models" / "model.joblib").unlink()
+    assert run_train(env, monkeypatch, synthetic(), args=(
+        "--matrix", str(matrix), "--feature-set", "v1+rank",
+        "--models-dir", str(trial / "models"))) == 1
+    assert not (trial / "models" / "model.joblib").exists()
+
+
+def test_a_matrix_built_by_other_code_is_refused_unless_overridden(env, monkeypatch):
+    import joblib
+    trial = env["tmp"] / "trial"
+    matrix = trial / "m.parquet"
+    trial.mkdir()
+    b = split.Boundaries(TRAIN_END, VAL_END, N)
+    meta = fb.matrix_meta(norms_as_of=TRAIN_END, boundaries=b, min_coverage=5)
+    fb.write_matrix(synthetic(), matrix, {**meta, "code_digest": "other code"})
+    args = ("--matrix", str(matrix), "--models-dir", str(trial / "models"))
+    assert run_train(env, monkeypatch, synthetic(), args=args) == 1
+    assert not (trial / "models" / "model.joblib").exists()
+    assert run_train(env, monkeypatch, synthetic(),
+                     args=args + ("--allow-code-drift",)) == 0
+    bundle = joblib.load(trial / "models" / "model.joblib")
+    assert bundle["code_drift_allowed"] and bundle["matrix_code_digest"] == "other code"
+
+
+def test_a_directory_holding_the_shipped_bundle_is_refused_wherever_it_is(tmp_path, monkeypatch):
+    """The shipped directory may be configured somewhere this process does
+    not look (.env is not read under test, or MODELS_PATH overridden); the
+    bundle itself is recognised by the manifest's sha256."""
+    import hashlib
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    monkeypatch.setattr(train, "REPORTS", reports)
+    elsewhere = tmp_path / "D" / "shipped"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "model.joblib").write_bytes(b"shipped bytes")
+    (reports / "model_manifest.json").write_text(json.dumps({"artifacts": {
+        "model.joblib": {"sha256": hashlib.sha256(b"shipped bytes").hexdigest()}}}))
+    assert train.trial_models_refusal(None, tmp_path / "cfg")
+    assert train.trial_models_refusal(str(tmp_path / "cfg"), tmp_path / "cfg")
+    assert "shipped model" in train.trial_models_refusal(str(elsewhere), tmp_path / "cfg")
+    (elsewhere / "model.joblib").write_bytes(b"a trial's bytes")
+    assert train.trial_models_refusal(str(elsewhere), tmp_path / "cfg") is None

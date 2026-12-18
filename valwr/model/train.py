@@ -356,14 +356,78 @@ def shuffled_target_check(X, y, X_test, y_test, draws: int = 25,
     }
 
 
+def trial_models_refusal(models_dir, configured) -> str | None:
+    """Why a trial run may not write to `models_dir`; None if it may.
+
+    Refused: no directory given; the directory config resolves for this
+    process (what the dashboard loads when run the same way); or any
+    directory already holding the shipped bundle, recognised by the sha256
+    reports/model_manifest.json records for it -- so a shipped directory this
+    process is not configured with (MODELS_PATH overridden here, .env read
+    elsewhere) is still caught. Where the models live is config's answer
+    alone (test_roleindex), so no path is guessed here."""
+    if not models_dir:
+        return ("a trial run (--feature-set, --matrix, --reports or "
+                "--models-dir) needs --models-dir: an explicit directory that "
+                "is not the shipped models directory")
+    target = Path(models_dir).resolve()
+    if target == Path(configured).resolve():
+        return (f"--models-dir {models_dir} is the shipped models directory; "
+                f"a trial run writes elsewhere")
+    bundle = target / "model.joblib"
+    manifest = REPORTS / "model_manifest.json"
+    if bundle.exists() and manifest.exists():
+        import hashlib
+        want = (json.loads(manifest.read_text(encoding="utf-8"))
+                .get("artifacts", {}).get("model.joblib", {}).get("sha256"))
+        if want and hashlib.sha256(bundle.read_bytes()).hexdigest() == want:
+            return (f"{bundle} is the shipped model (its sha256 is the "
+                    f"manifest's); a trial run writes elsewhere")
+    return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="valwr.model.train")
     ap.add_argument("--min-coverage", type=int, default=5)
     ap.add_argument("--rebuild", action="store_true",
                     help="rebuild the feature matrix rather than reusing parquet")
+    ap.add_argument("--matrix", default=None,
+                    help="the feature matrix to read, or to write with --rebuild "
+                         "(default: features.parquet beside the database)")
+    ap.add_argument("--feature-set", default=fb.BASE_FEATURE_SET,
+                    help="which feature set the matrix holds and the model uses "
+                         f"(default {fb.BASE_FEATURE_SET}; see features.build)")
+    ap.add_argument("--reports", default=None,
+                    help="write results.json here instead of the repository's "
+                         "reports/, and leave the README alone: for a trial run "
+                         "whose numbers are not the shipped model's")
+    ap.add_argument("--models-dir", default=None,
+                    help="where a trial run writes its bundle; required by any "
+                         "run with --feature-set, --matrix or --reports, and "
+                         "never the shipped models directory")
+    ap.add_argument("--allow-code-drift", action="store_true",
+                    help="train on a matrix whose recorded code digest differs "
+                         "from the current code (recorded in the bundle)")
     args = ap.parse_args(argv)
+    fb.feature_families(args.feature_set)          # an unknown set fails now
 
     s = config.load(require_key=False)
+
+    # A trial run -- another feature set, another matrix, results elsewhere --
+    # must not be able to replace the shipped model. --reports alone used to
+    # redirect results.json while the bundle still went to the shipped
+    # models directory, which the dashboard loads.
+    trial = bool(args.feature_set != fb.BASE_FEATURE_SET or args.matrix
+                 or args.reports or args.models_dir)
+    if trial:
+        refused = trial_models_refusal(args.models_dir, s.models_path)
+        if refused:
+            print(f"\n  REFUSED -- {refused}")
+            return 2
+        models_out = Path(args.models_dir)
+    else:
+        models_out = s.models_path
+
     conn = open_development(s.database_path)
 
     # --- 0. every agent in the data has a role ----------------------
@@ -381,19 +445,36 @@ def main(argv=None) -> int:
     print(f"split boundary: train ends {b.train_end}, val ends {b.val_end} "
           f"({b.n_matches:,} eligible development matches)")
 
-    cache = s.database_path.parent / "features.parquet"
+    shipped_matrix = s.database_path.parent / "features.parquet"
+    cache = Path(args.matrix) if args.matrix else shipped_matrix
+    if trial and (args.rebuild or not cache.exists()) and (
+            cache.resolve() == shipped_matrix.resolve()):
+        # The shipped matrix is what the default run and the holdout scorer
+        # read; a trial may read it but never (re)write it.
+        print("\n  REFUSED -- a trial run would write the shipped feature "
+              f"matrix {shipped_matrix}; pass --matrix elsewhere")
+        return 2
     expect = fb.matrix_meta(norms_as_of=b.train_end, boundaries=b,
-                            min_coverage=args.min_coverage)
+                            min_coverage=args.min_coverage,
+                            feature_set=args.feature_set)
     if args.rebuild or not cache.exists():
         rows = fb.build_all(conn, norms_as_of=b.train_end,
                             min_coverage=args.min_coverage)
-        df = fb.to_frame(rows)
-        fb.write_matrix(df, cache, expect)
+        df = fb.drop_other_families(fb.to_frame(rows), args.feature_set)
+        fb.write_matrix(df, cache, {**expect, "db_fingerprint": fb.db_fingerprint(conn)})
+        matrix_code = fb.code_digest()
     else:
         try:
-            df, _ = fb.read_matrix(cache, expect=expect)
+            df, meta = fb.read_matrix(cache, expect=expect)
         except fb.MatrixMismatch as e:
             print(f"\n{e}")
+            return 1
+        matrix_code = meta.get("code_digest")
+        if matrix_code != fb.code_digest() and not args.allow_code_drift:
+            print(f"\n{cache.name} was built by other code (digest "
+                  f"{str(matrix_code)[:12]}, current {fb.code_digest()[:12]}); "
+                  f"rebuild it, or pass --allow-code-drift to train on it "
+                  f"anyway (recorded in the bundle)")
             return 1
         print(f"  reusing {cache.name} ({len(df):,} rows) -- --rebuild to refresh")
 
@@ -416,6 +497,8 @@ def main(argv=None) -> int:
         print(f"  dropped {before - len(df):,} duplicate match_ids")
     print(split.describe(df))
 
+    # Never a column of a family outside this feature set.
+    df = fb.drop_other_families(df, args.feature_set)
     cols = feature_columns(df)
     tr, va, te = (df[df["slice"] == k] for k in ("train", "val", "test"))
     if min(len(tr), len(va), len(te)) < 50:
@@ -581,8 +664,11 @@ def main(argv=None) -> int:
                                va["started_at"].to_numpy())
     winner_name, eligible = choose_model(shippable, se)
 
-    out = REPORTS
-    out.mkdir(exist_ok=True)
+    # A trial never writes the repository's reports/: its results go to
+    # --reports, or beside its bundle.
+    out = (Path(args.reports) if args.reports
+           else models_out / "reports" if trial else REPORTS)
+    out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps({
         "n_train": len(tr), "n_val": len(va), "n_test": len(te),
         "n_features": len(cols),
@@ -611,8 +697,8 @@ def main(argv=None) -> int:
     import joblib
     from valwr.store import reference
 
-    models = s.models_path
-    models.mkdir(exist_ok=True)
+    models = models_out
+    models.mkdir(parents=True, exist_ok=True)
 
     print(f"\n  validation log-loss standard error {se:.4f}; "
           f"{len(eligible)} model(s) statistically tied")
@@ -649,6 +735,12 @@ def main(argv=None) -> int:
         "fitted_on_validation": [c for c in serving.COMPONENTS.get(winner_name, ())
                                  if c in VALIDATION_FITTED],
         "min_coverage": args.min_coverage,
+        "feature_set": args.feature_set,
+        # Which code built the matrix this model was fitted on, and whether
+        # a mismatch with the code that trained it was allowed by hand.
+        "matrix_code_digest": matrix_code,
+        "code_digest": fb.code_digest(),
+        "code_drift_allowed": bool(matrix_code != fb.code_digest()),
         "metrics": {r.name: r.__dict__ for r in results},
         "validation_metrics": {r.name: r.__dict__ for r in val_results},
     }, models / "model.joblib")
@@ -657,6 +749,9 @@ def main(argv=None) -> int:
     # Regenerate the README table from what was just measured. Hand-maintained
     # numbers went stale four times as the crawl grew, and each manual edit is
     # a chance to leave a claim standing that the latest run no longer supports.
+    if trial:
+        print(f"  README left alone: a trial run (results in {out})")
+        return 0
     try:
         from valwr.model import report
         report.main([])
