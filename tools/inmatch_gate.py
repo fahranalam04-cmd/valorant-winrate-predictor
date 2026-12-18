@@ -20,7 +20,7 @@ requirement prints PASS, FAIL, FLAG or INFO, and any FAIL exits non-zero.
 --baseline-only judges nothing: it prints the gate's own baseline numbers
 (and, with --null-study, the shuffled-label refits of honest reference
 learners, rule 5's reported diagnostic), ledgered as kind "smoke".
---known-answer judges one of the gate's own known-answer candidates (the six
+--known-answer judges one of the gate's own known-answer candidates (the seven
 known_answer_* files beside gate.py, predictions made by the gate's own fit)
 to show the gate gives the answer it should; ledgered as kind "smoke", never
 as an attempt.

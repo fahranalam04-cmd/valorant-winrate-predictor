@@ -1863,6 +1863,39 @@ def test_a_fit_that_ignores_its_inputs_fails_the_half_refit(small):
     assert out["refit"].ok and out["consistency"].ok, statuses(out)
 
 
+def test_the_prior_only_known_answer_is_the_weight_one_baseline(small, prior_dir,
+                                                               monkeypatch):
+    """B1 + the declared prior at weight 1, with the gate's own fit: gain
+    exactly 0 against the weight-1 baseline, no positive verdict against
+    the others, and declared fails for its one stated reason (0-0 is B1 +
+    prior, not the prior). Every other rule passes."""
+    # A weak prior (AUC at 0-0 about 0.55, as the real one), so the opening
+    # ceiling is not what fails it.
+    path = write_prior(prior_dir, _prior_table(G.prepare("match", small),
+                                               np.random.default_rng(3), c=0.01))
+    # The file declares the real table under DATA_HOME; it is swapped for the
+    # synthetic one (the real one is never read here).
+    monkeypatch.setattr(G, "ARTIFACT_ROOTS", (G.ROOT, prior_dir, G.DATA_HOME))
+    cand = dataclasses.replace(_known("known_answer_prior_only_match"),
+                               prior={"table": str(path), "scheme": "time-forward"})
+    res = G.judge(cand, small, check_seed=2, report_draws=5)
+    out = {r.name: r for r in res.requirements}
+    p, n = out["primary"], out["primary"].numbers
+    assert res.verdict == "FAIL" and p.status == "FAIL", p.detail
+    assert n["gain_vs_weight_one"] == 0.0 and n["se_vs_weight_one"] == 0.0, n
+    for k in ("fitted_weight", "validation_weight"):
+        assert not n[f"gain_vs_{k}"] > 2 * n[f"se_vs_{k}"], (k, n)
+    d = out["declared"]
+    assert d.status == "FAIL"
+    assert d.detail.startswith("the prediction before round 0 differs from the declared "
+                               "prior by up to "), d.detail
+    assert "renamed" not in d.detail and "calendar" not in d.detail
+    assert "unchanged with fresh match ids" in d.detail       # the disguise check passed
+    assert all(r.ok for k, r in out.items() if k not in ("primary", "declared")), \
+        statuses(out)
+    assert "B1 + the declared prior (fitted weight)" in out["calibration"].detail
+
+
 class _Frozen:
     def __init__(self, table):
         self.table = table

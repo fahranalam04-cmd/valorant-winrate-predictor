@@ -1473,7 +1473,7 @@ Round-0 start states across the 36,840 validation matches: 32,378 distinct,
 2,757 of them shared by two or more matches (7,219 matches); the figures
 behind "What may vary at 0-0".
 
-**Known answers.** Six candidates in `valwr/inmatch/candidates/`, prefixed
+**Known answers.** Seven candidates in `valwr/inmatch/candidates/`, prefixed
 `known_answer_`, show that the gate gives the answers it should on real
 data. They are not models. Their prediction file is the gate's own fit of
 their learner on every eligible training match (`predictions =
@@ -1503,6 +1503,16 @@ attempt.
   baked in would be. The refit reproduces the file, since the model never
   changes. It must fail `half_refit` (none of its predictions move) and
   the primary test (it is B1).
+* `known_answer_prior_only_match`: B1 + the real declared prior
+  (`D:/valwr/inmatch-candidates/prior.parquet` and its manifest, declared
+  as `match_ma2` declares it) at weight 1, at every state. It is there so
+  the prior branch (the join, the manifest checks, and the three prior
+  baselines) runs on real data before a real attempt. Expected, written
+  before any real run: FAIL on `primary` with a gain of exactly 0 against
+  the weight-1 baseline, and no positive verdict against the other two (the
+  prior is over-confident, so weight 1 is worse than either); FAIL on
+  `declared` for one stated reason, since its 0-0 prediction is B1 + prior,
+  not the prior, off by B1's own 0-0 logit; every other rule PASS.
 
 Run through the bench lock on development validation (36,840 matches, 24
 days; 84,228 training matches), 2026-12-18, smoke attempts 30 to 35, all
@@ -1523,11 +1533,12 @@ working set and, in brackets, the peak commit (private bytes).
 | frozen fit, match | FAIL | half_refit (0.0% moved), primary | 0 (0) | 0% (0% / 0%) | 78 s / 88 s | 1.81 GB (3.32 GB) |
 | baseline, round | FAIL | primary only | 0 (0) | 100% (100% / 100%) | 530 s / 560 s | 4.54 GB (5.99 GB) |
 | keyed leak, round | FAIL | declared (3.57e-01), no_future (moved 0.358), calibration (0.1091 vs 0.0034) | +0.36151 (0.0002) | 100% | 551 s / 584 s | 4.76 GB (6.28 GB) |
+| prior only, match | not yet run on real data (expected: FAIL, declared and primary; gain exactly 0 against weight 1) | | | | | |
 
 The round leak no longer fails `opening`, which is reported only for round
 models (AUC at round 0: baseline 0.5297, leak 1.0000); the declared check
 and the no-future cuts catch it. Every other requirement passed, including
-refit and consistency to 0 for all six. The baseline and surrender-leak
+refit and consistency to 0 for all six that ran. The baseline and surrender-leak
 gains were exactly zero, not merely small. Keeping the shuffled refits'
 predictions on the checked states costs nothing measurable: the shuffled
 stage took 13.3 s against 13.6 s before (match) and 88.8 s against 85.2 s
@@ -1618,7 +1629,7 @@ as a FAIL attempt.
 * Nothing checks whether a learner gets its outcomes from its inputs rather
   than its labels (rule 5 is reported only); rule 3 catches leaks that read
   the future or a key.
-* `--known-answer` judges only the six `known_answer_*` files beside
+* `--known-answer` judges only the seven `known_answer_*` files beside
   `gate.py`, but nothing stops someone editing one of them into a real
   model and getting a `smoke` verdict for it. Its verdict line, with the
   file's sha256, is in the ledger like any other.

@@ -169,7 +169,8 @@ ALL_TRAIN = "all-eligible-train"
 # The only candidates --known-answer judges: the gate's own, beside this file.
 KNOWN_ANSWERS = tuple(f"known_answer_{w}_{k}.py" for w in ("baseline", "keyed_leak")
                       for k in ("match", "round")) + ("known_answer_surrender_leak_match.py",
-                                                      "known_answer_frozen_fit_match.py")
+                                                      "known_answer_frozen_fit_match.py",
+                                                      "known_answer_prior_only_match.py")
 
 # --- Rule 5: shuffled labels, REPORTED ONLY ---------------------------------
 # The learner is refitted on training outcomes permuted within day, and on
