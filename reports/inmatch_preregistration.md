@@ -112,9 +112,13 @@ real attempt.
 - **Known limit, not closed by the gate:** an otherwise honest `fit` that
   loads one piece fitted on validation passes every rule. For MA-2 and MB-2
   this is covered only by tests that block file reads during `fit`.
-- **Not yet exercised on real data:** no known-answer candidate declares a
-  prior, so MA-2's attempt is the first real run of the three-baseline rule.
-  If that rule crashes rather than judges, the attempt still counts.
+- **Prior path exercised on real data.** A planted candidate that predicts
+  B1 + prior at weight 1 (`known_answer_prior_only_match`) was run as a smoke
+  run after this addendum was first written and before any real attempt. Its
+  verdict matched the one written in its docstring beforehand: FAIL on
+  `primary` with a gain of exactly 0 against the weight-1 baseline, and FAIL
+  on `declared` at the opening state. Weights on real data: 0.467 fitted on
+  train, 0.532 fitted on the judged validation states.
 - **Round memory:** trivial round candidates now peak at 4.5–4.8 GB.
 
 ## Conditions for running an attempt
