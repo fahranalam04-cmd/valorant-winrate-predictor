@@ -26,8 +26,11 @@ deleted on resume.
 **Two physically separate areas.** Rows of development matches
 (`started_at < DEVELOPMENT_END`) are written under
 `D:/valwr/data/inmatch/development/`. Every other row is written to a
-separate sealed directory beside it. See "Split rules" for who may read
-which.
+separate sealed directory beside it. `split.DEFAULT_DIR` names the
+development directory itself; the extractor and its CLI take that directory
+too (`--out`), and the sealed path is built in one private function in
+`extract.py`, so no public constant names the root that holds both. The
+on-disk layout is unchanged. See "Split rules" for who may read which.
 
 | dataset | grain | what it holds |
 |---|---|---|
@@ -38,11 +41,17 @@ which.
 
 **Round start vs. same round.** A `post_` column describes what happened
 *in* that round. It is a leak in any model predicting that round.
-`valwr/inmatch/features.py` holds the allow-list `ROUND_START_FEATURES`, and
-`round_start_frame` raises `LeakError` on anything else. The one exception is
-a lag of a `post_` column from earlier rounds of the same match
-(`lag_post(..., k>=1)`, named `lag{k}_post_*`). The baselines take their
-inputs through it. AFK is `was_afk` *during* the round, so it is a `post_`
+`valwr/inmatch/features.py` holds the allow-list `ROUND_START_FEATURES` and
+owns the feature frame: callers pass feature *names* to `features.load`
+(which reads through `split.load`) or `features.from_matches` (raw match
+objects, through the extractor), and get back a `RoundFrame` with keys,
+features and same-round labels kept apart. A name outside the allow-list
+raises `LeakError`. The one exception is a lag of a `post_` column from
+earlier rounds of the same match (`lag{k}_post_*`, k >= 1), computed by the
+builder. No function accepts a caller's frame, so a column assigned or
+renamed onto the rounds cannot reach a model, and a duplicated
+(match_id, round_no) raises `DuplicateRoundError` rather than letting a lag
+return the same round's value. The baselines take only a `RoundFrame`. AFK is `was_afk` *during* the round, so it is a `post_`
 column and not a round-start total.
 
 **Deduplication.** A match appears once in each of its players' match lists,
@@ -166,14 +175,20 @@ tabulated.
 | score from all listed rounds != `teams[].rounds.won` | 5,936 (= the surrenders) |
 
 Raw layer, all responses read (no outcomes): 54,762 match-bearing
-responses, 494,417 match objects, 195,670 distinct competitive matches,
-298,704 duplicate copies (0 whose round winners or final score differ from
-the kept copy), 43 non-competitive objects and 0 quarantined matches.
-Output: `match_index` 195,670 rows, `rounds` 4,107,210, `events` 33,829,688,
-about 430 MB of Parquet in all. Of those, `development/` holds 163,889,
-3,439,742 and 28,323,435; the rest is sealed. The run read
-raw ids 1-55,933, the table's maximum when it started. A re-run extracts
-only what the crawler has added since.
+responses, 298,704 duplicate copies (0 whose round winners or final score
+differ from the kept copy), 43 non-competitive objects and 0 quarantined
+matches. `development/` holds `match_index` 163,889 rows, `rounds` 3,439,742
+and `events` 28,323,435. The run read raw ids 1-55,933, the table's maximum
+when it started. A re-run extracts only what the crawler has added since.
+
+Totals that include later matches (all match objects, all distinct
+matches, rows per dataset across both areas) are no longer reported: each,
+minus a development count, is a count of sealed matches. An earlier version
+of this section printed them once. `--summary` now prints development row
+counts and the raw-layer counters above only; the later-match quality
+counters and raw totals live in the sealed directory, not in
+`_checkpoint.json`. The real checkpoint still holds the old
+`not_development` bucket until the extractor next runs, which moves it.
 
 The 15-match gap from the `matches` table is consistent with backfilled
 older matches that arrived after the extraction's raw-id snapshot. It was
@@ -205,12 +220,14 @@ labels rows with one. It asks only `DEVELOPMENT_END`, `is_development`,
   windows and the unused gap between them included.
 
 Extraction stores later rows too, in a physically separate directory, and
-flags them `match_index.development = False`. Their quality counters sit in
-a separate bucket and are never tabulated.
+flags them `match_index.development = False`. Their quality counters, and
+the raw totals that would give their count away, are kept in the sealed
+directory rather than the shared checkpoint, and are never tabulated.
 
-* **Reading development rows.** `split.load` is the only sanctioned reader.
-  It reads `development/` and nothing else; the name of the sealed directory
-  appears nowhere in `split.py`. It filters `started_at < DEVELOPMENT_END`
+* **Reading development rows.** `split.load` is the only sanctioned reader
+  (`features.load` calls it). Its `base` is the development directory, and
+  it refuses the extraction root; the name of the sealed directory appears
+  nowhere in `split.py`. It filters `started_at < DEVELOPMENT_END`
   again at read time (and, when one split is asked for, that split's days)
   and runs `assert_development` on what comes back. Asked for any split but
   train/val/test, it raises `HoldoutError`, a `HoldoutViolation`.
@@ -220,20 +237,39 @@ a separate bucket and are never tabulated.
   * on resume it reads the sealed `match_index` key columns (match id, start
     time, raw id, content hash) to rebuild the set of matches already
     extracted;
-  * `row_counts` reads Parquet metadata to count rows (no rows read).
+  * it keeps the later matches' quality counters in the sealed directory.
+  Its public `row_counts` covers the development directory only. Two
+  private helpers count the sealed area's rows and read its counters, for
+  tests on a synthetic extraction; they are allow-listed by name.
 * **The extractor and the database.** The extractor reads `raw_response`
   directly, which the guarded connection refuses by design. It is exempt as
   extraction only: it fits and scores nothing.
 
 `test/test_inmatch_sealed.py` enforces the file rules by scanning every
-module in `valwr/`, `tools/` and `test/`:
+module in `valwr/`, `tools/` and `test/`. The rule is inverted: in-match
+code and tests get rows only through `split.load`.
 
-* any module that reads Parquet and points at the in-match extraction fails,
-  unless it is `split.py` or `extract.py`;
-* any module that names the sealed directory fails, unless it is
-  `extract.py`, a `holdout.READERS` scorer, or an in-match test on a
-  synthetic extraction in a temporary directory;
-* planted offenders prove that the scanner fires.
+* Any module that references the in-match data (names `DEFAULT_DIR`,
+  `DEV_SUBDIR`, `development_dir` or an extract helper returning the sealed
+  path, calls `extract.run`, or holds the in-match path as a string, folded
+  so `'in' + 'match'` counts) and reads Parquet fails, unless it is
+  `split.py` or `extract.py`. Reading Parquet includes any pandas, pyarrow
+  (`pyarrow.dataset` via a bare `import pyarrow` too), polars, duckdb or
+  fastparquet reader, and calling any function in the tree that reads one.
+  Those reader helpers are resolved across modules, so a helper defined
+  elsewhere and called with the in-match directory is caught. Tests get no
+  exemption.
+* Any module that names the sealed directory fails: a string that folds to
+  it (`'seal' + 'ed'` counts), an identifier containing it, or an extract
+  helper that returns its path. `extract.py` and `holdout.READERS` may, and
+  two tests are allow-listed by name, each with its reason.
+* Climbing out of the development directory (`.parent`, `dirname`, `..`)
+  fails outside `extract.py`.
+* A test that points at the real extraction fails.
+* Planted offenders prove that every rule fires.
+
+The scan is static. A path or reader reached through values it cannot fold
+(a computed `getattr`, `eval`, a path read from a file) is not seen.
 
 `test/test_holdout.py` covers the restricted holdout names, and
 `test/test_inmatch_split.py` covers the loader. That is static and fixture
@@ -508,6 +544,353 @@ are accurate.
 ```
 .venv/Scripts/python.exe tools/inmatch_extract.py            # full run; resumes
 .venv/Scripts/python.exe tools/inmatch_extract.py --summary  # counts + QC
-.venv/Scripts/python.exe tools/inmatch_baselines.py          # ~5 min, peak ~1.3 GB; tables -> baselines.md/json
+.venv/Scripts/python.exe tools/inmatch_baselines.py --report-dir D:/valwr/data/inmatch  # ~5 min, peak ~1.3 GB; tables -> baselines.md/json
 .venv/Scripts/python.exe -m pytest test/test_inmatch_*.py
 ```
+
+## How in-match models are judged
+
+`tools/inmatch_gate.py` (logic in `valwr/inmatch/gate.py`, tests in
+`test/test_inmatch_gate.py`) is the acceptance gate for in-match models.
+It exists so that the people who build a model are not the ones who judge
+it:
+
+* the gate fits its own baseline on train;
+* it loads its own labels through `split.load` and `features.load`;
+* it recomputes every metric from the candidate's predictions;
+* it re-runs the candidate's code, and refits its learner, on inputs it cuts
+  and disguises itself.
+
+**Threat model.** The gate protects against carelessness and honest
+mistakes, the same stance as the pre-match guards. It does not protect
+against a determined adversary. Candidate code runs in the gate's own
+process with full access to it: it could patch the gate, the ledger writer
+or the data in memory. Nothing here sandboxes it.
+
+```
+.venv/Scripts/python.exe tools/inmatch_gate.py --kind match --candidate tools/candidates/x.py
+.venv/Scripts/python.exe tools/inmatch_gate.py --kind round --candidate tools/candidates/x.py
+.venv/Scripts/python.exe tools/inmatch_gate.py --kind match --baseline-only [--null-study]
+```
+
+`--baseline-only` judges nothing. It loads development data through the same
+code path and prints the gate's own baseline numbers; `--null-study` adds
+the shuffled-label refits of honest reference learners behind rule 5. It is
+ledgered as kind `smoke`. The gate's own entry points refuse an unledgered
+run: `load_development`, `baseline_report` and `judge` on data that
+`load_development` returned need a run token, which only the command line's
+`start_run` makes, after writing the run's ledger line. Synthetic data, as in
+the tests, needs no token. That is a guard against carelessness, not a lock:
+a `DevData` assembled by hand from `split.load` is indistinguishable from
+synthetic data and would be judged without a ledger line.
+
+**The two kinds.**
+
+* **match** (A): P(Blue wins the match) at the start of every round. It is
+  scored at every valid round-start state of every eligible validation match
+  (`baselines.score_states`). The baseline is B1.
+* **round** (B): P(the attackers win this round) at states inside a round.
+  The baseline is the empirical table of (alive attackers, alive defenders,
+  spike planted, time bucket), shrunk level by level toward coarser cells
+  (pseudo-count 50 each). At the round start (t = 0) it is R1 instead.
+
+The gate, not the builder, defines kind B's states.
+`gate.round_state_grid(rounds, events)` returns them: every played round, at
+t = 0, 10 s, 20 s and so on up to 150 s of round time, for as long as the
+round is not visibly over by what has happened up to t. The round is over
+when:
+
+* one side has lost all five players;
+* the spike has been defused;
+* the spike was planted 45 s ago or more;
+* there has been no plant by t and t is past 100 s.
+
+Each condition uses only events at or before t, so cutting a round after t
+never changes the states at or before it. The time buckets are 0, 0-30 s,
+30-60 s, 60-90 s and 90 s+. `gate.state_situation(events, states)` is the
+gate's own alive/planted computation, safe to call inside a model.
+
+**The input contract.** A candidate file is Python that defines `CANDIDATE`,
+a `gate.Candidate`. It must live under `tools/candidates/` or
+`valwr/inmatch/candidates/`, where `test/test_inmatch_sealed.py` scans it like
+any other module; the gate refuses a candidate file anywhere else. Relative
+paths in it resolve against the file's folder. Every file it names (the
+predictions, the training ids, the prior table) must be in the repository or
+under `D:/valwr/`, and never under `D:/valwr/data/`, which holds the database
+and the extraction.
+
+| field | what it is |
+|---|---|
+| `kind`, `name` | `"match"` or `"round"`; a label |
+| `predictions` | one file per model, `.csv` or `.parquet`. A: `match_id, round_no, p`, where p = P(Blue wins the match). B: `match_id, round_no, t_ms, p`, where p = P(attackers win the round). One row per state; every validation state covered; development match ids only. Dev-test rows are optional and only reported. Any other column is ignored, and the run lists it. |
+| `predict(inputs)` | the trained model that wrote the file: takes an `Inputs` and returns a DataFrame of the state keys plus `p` |
+| `fit(inputs, labels)` | the learner: returns a new `predict`-like callable trained on `inputs`, with targets taken **only** from `labels`. With `validation_fitted` declared, the gate calls `fit(inputs, labels, val_inputs, val_labels)`. |
+| `train_match_ids`, `train_end` | every match the model was trained on (a list, or a file with one id per line), and the cutoff the builder used |
+| `validation_fitted` | `[{"name", "scheme"}]` for anything fitted on validation (calibrator, blend). The scheme must be `time-forward` or `grouped-k-fold`. |
+| `prior` | match models only: `{"table": file with match_id, p, fitted_through; "scheme": "time-forward"}` |
+| `stochastic`, `seed` | a learner that draws random numbers says so and fixes its seed |
+| `columns` | `{"rounds": [...], "events": [...]}`: what the code reads, so the gate loads less (default: everything) |
+
+`Inputs` has four parts, always cut by the gate:
+
+* `rounds`: rows of the `rounds` dataset;
+* `events`: rows of the `events` dataset for the same rounds;
+* `matches`: `match_id`, `started_at`, `map`, plus `prior_blue` when a prior
+  is declared. Never the winner or the final score;
+* `states`: the keys to predict.
+
+`labels` has `match_id, y` for A (y = Blue won the match) and
+`match_id, round_no, y` for B (y = the attackers won the round). A model
+receives the whole match and must restrict itself; the no-future check
+enforces that.
+
+**Every re-run is disguised.** Whenever the gate runs the candidate's code
+(the consistency check, the opening check, every truncation and team swap,
+the refit and the shuffled refits), each match gets a fresh random id, and
+every start time moves earlier by the same whole number of weeks (1 to 52,
+drawn per check). Order, gaps, day of week and time of day are kept. A model
+may use ids to join tables and times to order matches and measure gaps. A
+model that looks something up by match id or by calendar time gives
+different predictions on disguised input, and fails. That covers a side
+table of outcomes, a cached per-match prior and a stray dictionary keyed by
+`(match_id, round_no)`.
+
+**What the candidate declares, and how each declaration is checked.** No
+metric, label or feature column the candidate supplies is read; `notes` is
+never read. The declarations are read, and none is taken on trust:
+
+| declaration | read for | checked by |
+|---|---|---|
+| `kind` | which rules apply | must equal `--kind` |
+| `predictions` | the keyed `p` | coverage and range; consistency and refit must reproduce it |
+| `predict` | re-runs | consistency, no-future, antisymmetry, opening |
+| `fit` | refits | must reproduce the file (refit); shuffled-label refits (rule 5) |
+| `train_match_ids` | what the refit trains on | each must be a development match starting before `TRAIN_END` by the gate's own index; the refit trains on exactly these, so a wrong list does not reproduce the file |
+| `train_end` | nothing else | must be at or before `TRAIN_END` |
+| `validation_fitted` | passing validation to `fit` | scheme must be out of fold; the scheme itself is not verifiable, but the refit must still reproduce the file. An undeclared component fitted on validation fails the refit |
+| `prior` (table, `fitted_through`, scheme) | `matches.prior_blue` | the scheme must be time-forward; `fitted_through` must precede each match's start by the gate's index (a declared date, which the gate cannot verify further); the 0-0 prediction must equal the prior |
+| `stochastic`, `seed` | nothing else | a stochastic learner without a seed fails the refit |
+| `columns` | what to load | a column the code needs but did not declare is missing, and the code fails |
+
+**The pass rules.** They were fixed before any model existed. Each is a
+named constant in `gate.py`, and any FAIL exits non-zero.
+
+| rule | requirement | decides? |
+|---|---|---|
+| 1 | Primary. A: the paired validation log-loss gain over B1 on close states (abs(score difference) <= 2) must exceed 2 x the larger of the day-bootstrap and 7-day moving-block SEs. B: the same on all states, and no time bucket's gain below -2 of its own SE (one-sided). Whole matches resample together: all rows of a match share its start day. 2,000 draws. | yes |
+| 2 | Pooled validation ECE (10 equal-count bins) may exceed the baseline's by 0.005; it fails only when the excess over that margin is more than 2 SE of (candidate ECE - baseline ECE), whole matches resampled (200 draws). Both ECEs and the SE are printed; ECE is reported per score state (A) and per time bucket (B). | yes |
+| 3 | `consistency`: `predict` re-run on every validation match, disguised, reproduces the file to 1e-9 (also on a sample with null-capable dtypes). `no_future`: cut at the start of every round (A; 12 matches), or after every state of 3 rounds per match (B; 8 matches), the predictions at or before the cut must not move by more than 1e-9. A cut keeps earlier rounds whole, nulls the cut round's `post_` columns and keeps its events only up to t. `refit`: `fit` on the declared training matches with their true labels, disguised, then run on all of validation, reproduces the file to 1e-9. A candidate that raises (or exits) on any of these fails. | yes |
+| 4 | A: Blue and Red swapped everywhere (columns, values, and the prior made 1 - prior) gives 1 - p to 1e-9 | yes |
+| 5 | `fit` refitted on train with outcomes permuted within day, and on each permutation's complement: every refit's validation log-loss gain over a constant must be at most 0.5 x the true-label refit's gain + 0.002. AUCs are reported. No `fit`, or one that fails, is a FAIL. | yes |
+| 6 | Every declared training match is a development match starting before `TRAIN_END`, and `train_end` is at or before it. Validation-fitted parts are declared out of fold. A declared prior must cover every training and validation match, satisfy `fitted_through` < the match's start (else in-sample: FAIL), and equal the model's 0-0 prediction to 1e-9. Opening check: the 0-0 prediction of every validation match must not move when the match is renamed and its start shifted. | yes |
+| 7 | AUC at 0-0 above 0.60 fails (the pre-match ceiling). Pooled AUC above 0.90 (A) or 0.88 (B) is FLAGGED, not failed. | partly |
+| 8 | Pooled tables, close states, per score difference, per rounds played (OT is its row), per time bucket (B), and dev-test | no |
+
+**What may vary at 0-0.** Before round 0 is played, the inputs hold the map,
+which side attacks first, the round-0 buy (each team's economy after the buy
+phase), the declared prior and the match's id and start time. A no-prior
+model may use the first three; the id and the calendar must not matter. The
+earlier check grouped validation matches by the 14 round-start columns and
+required one prediction per group. On real development validation it was
+nearly vacuous: of 36,840 matches, the round-0 start states form 32,378
+groups, only 2,757 of them shared by two or more matches (7,219 matches,
+20%). The disguise check replaces it and covers every validation match. Its
+messages say which part moved the prediction: the id (declare a prior) or
+the calendar (a calendar-dependent opening is a pre-match prior too; the
+gate shifts start times in every re-run, so it cannot be judged otherwise).
+
+**Where the rules were interpreted, and why.** None of these makes a rule
+easier to pass than written, except rule 5's AUC band and the bucket floor,
+both explained below.
+
+* **Rule 5 decides on the gain of shuffled refits, not on their AUC.** The
+  written rule, validation AUC within 0.5 ± 0.02, is unworkable for honest
+  learners. A refit on shuffled labels has tiny coefficients of random sign,
+  and AUC reads only the ranking, so the AUC lands anywhere between the best
+  honest feature's AUC and 1 minus it. Measured:
+  * R1, refitted on round outcomes shuffled within day (real data), gave
+    validation AUC 0.593, 0.611, 0.499, 0.644, 0.568 and 0.542 over 6 seeds,
+    with a prediction sd near 0.001;
+  * B1 (real data) gave 0.478 to 0.526 on close states, 2 of 6 outside the
+    band;
+  * the honest test candidates (synthetic data, where the economy column is
+    strongly informative) gave 0.23 to 0.77.
+
+  An earlier version averaged each permutation with its complement. That
+  mean is exactly 0.5 for every label-symmetric learner, whatever its
+  features contain, so it had no power against leaks; it also failed honest
+  monotone learners, whose two halves do not mirror. It is gone.
+
+  The rule now asks whether a refit on shuffled outcomes still predicts the
+  true outcomes. Each refit is scored on true validation outcomes by its
+  log-loss gain over a constant (its own training base rate). The gate also
+  refits on the true labels (rule 3's refit). Every shuffled refit's gain
+  must be at most 0.5 of the true refit's gain, plus 0.002. Measured shares
+  (largest shuffled gain over the true refit's gain):
+
+  | learner | synthetic, 360 training matches | real development data |
+  |---|---|---|
+  | A: B1 score table (label-symmetric) | 0.29 | 0.040 (true gain 0.169) |
+  | A: logistic on credits and score (label-symmetric) | 0.25 | 0.042 (0.162) |
+  | A: class-weighted logistic, 1:2 | 0.13 | every shuffled gain negative, -0.056 to -0.064 (0.121) |
+  | A: isotonic in score difference (monotone) | 0.33 | 0.044 (0.162) |
+  | B: logistic on round-start credits (label-symmetric) | 0.10 | 0.029 (0.035) |
+  | B: class-weighted logistic, 1:2 | true gain negative; every shuffled gain negative | true gain negative (-0.017); every shuffled gain negative, -0.042 to -0.052 |
+  | B: isotonic in alive difference (monotone) | 0.04 | 0.014 (0.148) |
+  | sign-aligned: final score from the inputs, labels used only for a sign | 1.00 | - |
+  | ignores the labels, counts the final score | 1.00 | - |
+
+  The synthetic column is 12 refits per learner on the smallest synthetic
+  data. The real-data column is `--baseline-only --null-study`: 5 pairs (10
+  refits) per learner, trained on 20,000 randomly chosen training matches,
+  scored on all validation states; in brackets, the true-label refit's gain
+  over a constant. On real data the largest shuffled gain of any honest
+  learner was 0.0071 (match) and 0.0020 (round), against true gains of 0.12
+  to 0.17 (match) and 0.035 to 0.148 (round). Learners with an asymmetric
+  class weight lose to a constant under shuffled labels; that cannot fail
+  the rule, which bounds gains from above. Honest learners keep a small share,
+  which shrinks as training grows. A learner that recovers the outcomes
+  another way keeps all of it: in both halves if it ignores the labels, in
+  one half of every pair if it uses them only for a sign. What rule 5 does
+  not catch: a leaked feature under a label-symmetric learner. Under
+  shuffled labels its coefficient is noise like any other. Rule 3 catches
+  those: no-future, consistency and refit, all disguised.
+* **A learner that does not use the labels fails rule 5.** That includes an
+  honest one, such as a match model computed from a round-win model by the
+  race-to-13 arithmetic. To be judged, it must take its target from
+  `labels`.
+* **The bucket floor is -2 SE, one-sided.** Written as -1 SE, it failed a
+  model with zero true gain in one bucket (and real gain elsewhere) 17.1% to
+  29.5% of the time. At -2 SE, simulated as for the false-PASS rates below,
+  that wrong FAIL happens in 32 of 1,000 (3.2%) simulated independent-day
+  slices and 136 of 1,000 (13.6%) under AR(0.7) day effects. These rates
+  are per bucket. The simulation uses the whole validation shape; a bucket
+  holds fewer states, but its own SE scales with them, so the per-bucket
+  rate is about the same. Kind B has five buckets, so a model with zero true
+  gain in several of them is wrongly failed more often: up to about five
+  times these rates if the buckets were independent, less since they share
+  matches and days.
+* **Calibration fails only beyond 2 SE of the margin.** ECE is noisy on a
+  slice whose rows share each match's outcome. The margin of 0.005 stands;
+  the SE only stops noise from deciding.
+* **Rule 1 adds a minimum of 21 calendar days** (`MIN_VALIDATION_DAYS`,
+  as in the pre-match gate). With fewer, the day bootstrap has too few
+  clusters to trust. Validation has 24 days, so it does not bind.
+  Per-row log-loss differences below 1e-12 count as zero, so rounding noise
+  against an identical baseline is not a gain.
+* **Rule 2 decides on pooled validation ECE**, as written. Pooled ECE is
+  dominated by late, lopsided states. The close-state and per-state figures
+  are printed beside it but do not decide.
+* **Kind B's baseline is as specified**, so mid-round it ignores economy,
+  which R1 shows is a real signal. A round model can beat it mid-round just
+  by carrying round-start economy forward. Read a B gain by time bucket.
+* **A prior is defined for match models only.** A round model's opening
+  state is held to the disguise check.
+* **The checked matches, permutations and disguises are drawn from a random
+  seed** that is recorded in the ledger. A builder cannot special-case them
+  in advance, and a run can still be reproduced.
+
+**How often the primary test passes a model that is not better.** These
+are simulated, not measured on data. The test
+`test_the_simulated_rates_are_the_constants_the_gate_prints` simulates zero
+true gain at the real validation shape: 24 days with the real per-day counts
+of eligible validation matches (210 to 5,307 a day, 36,840 in all), one
+paired gain per match. Each gain is an AR(rho) day effect with stationary sd
+0.002 plus per-match noise with sd 0.03; those two numbers are assumptions.
+Over 1,000 simulations per row:
+
+| day effects | false PASS (gain > 2 SE) | bucket floor wrong FAIL (gain < -2 SE) |
+|---|---|---|
+| independent days | 38 of 1,000 (3.8%) | 32 of 1,000 (3.2%) |
+| AR(0.7) day effects | 160 of 1,000 (16.0%) | 136 of 1,000 (13.6%) |
+
+Independent days come out above the nominal 2.3%. With 24 very unequal days
+(the largest holds 14% of the matches), the day bootstrap underestimates
+the SE. Persistent day effects are worse: 24 days hold about three and a
+half 7-day blocks, too few for any block bootstrap to see the persistence.
+The remedy is more validation days, a later epoch, not a tuned multiplier.
+Every run prints the false-PASS rates as a standing caveat, from
+`gate.FALSE_PASS_COUNTS`; the test re-runs the simulation, requires the same
+counts (and `gate.BUCKET_WRONG_FAIL_COUNTS`), and checks that this section
+quotes them.
+
+**How often a sampled check misses.** Consistency and the refit cover every
+validation match, so a lookup or a mismatch anywhere in validation is seen.
+Truncation (no-future) and the team swap are costlier and use a random
+sample: 12 matches for A, 8 for B. A no-future leak present in a fraction f
+of matches is missed with probability (1 - f)^12 (A) or (1 - f)^8 (B): 3.2%
+and 10.0% for f = 25%, and never for a leak present in every match. A leak
+the prediction file carries but `predict` hides from cut inputs shows up in
+consistency, which runs `predict` on whole, uncut matches.
+
+**The ledger.** `reports/inmatch_gate_ledger.jsonl` in the gate's own
+repository, whatever the working directory; the gate refuses to run from
+another repository, and there is no option to write the ledger anywhere
+else. A run writes two lines:
+
+1. a **started** line, before the candidate file is even imported: a run id,
+   the attempt number for that kind, the arguments, the sha256 of the
+   candidate file, of `gate.py` and of `tools/inmatch_gate.py`, the git
+   commit and dirty flag;
+2. a **verdict** line referencing the run id, before anything is printed:
+   candidate name and sha256 (code, predictions, training ids, prior and
+   declarations), the check seed, the baseline's numbers, every
+   requirement's status, detail and numbers, the verdict, and the error if
+   there was one.
+
+Exactly what is recorded on each way out:
+
+* a PASS, a FAIL, an exception, a usage error, Ctrl-C, and a candidate that
+  calls `sys.exit` (at import, in `predict` or in `fit`): both lines, the
+  verdict line before any output;
+* `os._exit`, a kill, a crash of the interpreter, a power cut: the started
+  line only.
+
+A started line with no verdict counts as a FAIL attempt of its kind, and the
+next run of that kind lists it. A damaged earlier line never stops a run
+from being recorded; it counts as an attempt.
+
+**The gate's numbers on real data.** `--baseline-only` through the bench
+lock (attempts are in the ledger as kind `smoke`):
+
+Run on 2026-12-17 (`--kind match` and `--kind round`, each with
+`--null-study`; attempts 1 and 2 of kind `smoke`). Development validation
+holds 36,840 eligible matches over 24 days.
+
+| | match (B1) | round (table, R1 at t = 0) |
+|---|---|---|
+| validation states | 767,713 | 4,532,895 |
+| pooled log loss / AUC / ECE | 0.5237 / 0.8105 / 0.0028 | 0.5293 / 0.7984 / 0.0034 |
+| close states (A), round starts (B) | 437,502: log loss 0.6508, AUC 0.6613 | 766,553: R1 log loss 0.6512, AUC 0.6571 |
+| round log loss by time bucket | - | 0: 0.651; 0-30 s: 0.562; 30-60 s: 0.428; 60-90 s: 0.407; 90 s+: 0.425 |
+| load and prepare | 13 s | 94 s |
+| whole run, null study included | 88 s | 531 s, about 5.7 GB peak working set (sampled) |
+
+Round-0 start states across the 36,840 validation matches: 32,378 distinct,
+2,757 of them shared by two or more matches (7,219 matches); the figures
+behind "What may vary at 0-0".
+
+No candidate has been judged on real data yet. A round candidate's refit
+and shuffled refits (five fits) train on every declared training match, not
+the null study's 20,000, and consistency runs `predict` on all 4.5 million
+validation states, so a real judgement needs more memory than the 5.7 GB
+smoke run; run it through the bench lock on a quiet machine. A run killed
+for memory leaves a started line and counts as a FAIL attempt.
+
+**What the gate cannot do.**
+
+* It cannot defend against a deliberate attacker: candidate code runs
+  in-process with full access and could patch the gate itself.
+* Its token guard stops an unledgered run through its own entry points, not
+  code that builds a `DevData` by hand from `split.load` (see above).
+* It reads only development data. Validation is the slice a builder tunes
+  against, so a PASS margin is optimistic when the candidate was chosen by
+  looking at it.
+* It cannot verify that a declared validation-fitted component was truly
+  fitted out of fold, nor a prior's `fitted_through` beyond comparing it
+  with the match's start.
+* Rule 5 does not catch a leaked feature under a label-symmetric learner
+  (rule 3 does, when the leak reads the future or a key).
+* Truncation and team swaps run on a sample (see the miss probabilities
+  above).
+* Swapping teams does not renumber roster slots.
