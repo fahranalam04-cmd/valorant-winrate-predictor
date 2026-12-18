@@ -62,9 +62,13 @@ def pytest_unconfigure(config):
 
 OUTCOMES: dict[str, str] = {}
 # Every test this session will run, keyed the same way, fixed after `-k` and
-# other deselection: the status check uses it to tell a full run (every
-# ledger guard collected) from a subset run, which it skips rather than fails.
+# other deselection.
 COLLECTED: set[str] = set()
+# A full run: nothing deselected and every test/test_*.py file collected. Only
+# a full run fails a ledger guard that was never collected or never ran; a
+# subset run skips that part of the status check, with the reason.
+FULL_RUN = False
+_DESELECTED = [0]
 LAST = "test_every_status_agrees_with_this_runs_outcomes"
 
 
@@ -73,8 +77,16 @@ def _key(nodeid: str) -> str:
     return f"{path.replace(os.sep, '/')}::{name.split('[', 1)[0]}"
 
 
+def pytest_deselected(items):
+    _DESELECTED[0] += len(items)
+
+
 def pytest_collection_finish(session):
+    global FULL_RUN
     COLLECTED.update(_key(i.nodeid) for i in session.items)
+    files = {_key(i.nodeid).split("::")[0] for i in session.items}
+    on_disk = {f"test/{p.name}" for p in Path(__file__).parent.glob("test_*.py")}
+    FULL_RUN = _DESELECTED[0] == 0 and on_disk <= files
 
 
 def pytest_collection_modifyitems(session, config, items):
@@ -84,12 +96,15 @@ def pytest_collection_modifyitems(session, config, items):
 
 
 def pytest_runtest_logreport(report):
+    # One outcome per test, all its parametrizations folded: any failed case
+    # makes it failed, and any skipped case makes it skipped -- a passing case
+    # never hides a skipped one.
     if report.when == "call" or report.outcome != "passed":
         key = _key(report.nodeid)
         prior = OUTCOMES.get(key)
         if report.failed or prior == "failed":
             OUTCOMES[key] = "failed"
-        elif report.skipped and prior is None:
+        elif report.skipped or prior == "skipped":
             OUTCOMES[key] = "skipped"
-        elif report.passed and prior in (None, "skipped"):
+        else:
             OUTCOMES[key] = "passed"

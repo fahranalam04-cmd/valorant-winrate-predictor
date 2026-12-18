@@ -1,9 +1,11 @@
 """Fit the in-match baselines on train; report on val and dev-test.
 
-    .venv/Scripts/python.exe tools/inmatch_baselines.py [--base DIR] [--draws 1000] [--metric-draws 100]
+    .venv/Scripts/python.exe tools/inmatch_baselines.py [--base DEV_DIR] [--report-dir DIR] [--draws 1000] [--metric-draws 100]
 
-Reads only development data through valwr.inmatch.split.load, which refuses
-the holdouts. Writes baselines.json and baselines.md next to the data and
+Reads only development data, through valwr.inmatch.features.load (rounds,
+by feature name) and valwr.inmatch.split.load (the match index), which
+refuse the holdouts. `--base` is the development directory. Writes
+baselines.json and baselines.md to `--report-dir` (default: `--base`) and
 prints the markdown. See docs/INMATCH.md.
 """
 
@@ -22,9 +24,7 @@ import numpy as np
 import pandas as pd
 
 from valwr.inmatch import baselines as bl
-from valwr.inmatch import split
-
-ROUND_COLS = ["round_no", *bl.ROUND_INPUTS, *bl.LABEL_COLS]
+from valwr.inmatch import features, split
 
 
 def _fmt(v, se):
@@ -77,7 +77,10 @@ def render(allres: pd.DataFrame, header: str) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="inmatch_baselines")
-    ap.add_argument("--base", type=Path, default=split.DEFAULT_DIR)
+    ap.add_argument("--base", type=Path, default=split.DEFAULT_DIR,
+                    help="the extraction's development directory")
+    ap.add_argument("--report-dir", type=Path, default=None,
+                    help="where baselines.json/.md go (default: --base)")
     ap.add_argument("--draws", type=int, default=1000,
                     help="bootstrap draws for mean metrics (log loss, Brier, accuracy)")
     ap.add_argument("--metric-draws", type=int, default=100,
@@ -86,10 +89,11 @@ def main(argv=None) -> int:
                     help="rebuild baselines.md from baselines.json without refitting")
     args = ap.parse_args(argv)
     t0 = time.time()
+    report = args.report_dir or args.base
     if args.render_only:
-        saved = json.loads((args.base / "baselines.json").read_text())
+        saved = json.loads((report / "baselines.json").read_text())
         text = render(pd.DataFrame(saved["results"]), saved["header"])
-        (args.base / "baselines.md").write_text(text, encoding="utf-8")
+        (report / "baselines.md").write_text(text, encoding="utf-8")
         print(text)
         return 0
 
@@ -106,8 +110,8 @@ def main(argv=None) -> int:
     def rows_of(sp):
         """One split's score states and round rows; one split in memory at a
         time keeps a full run inside this machine's memory budget."""
-        rounds = split.load("rounds", [sp], base=args.base, bounds=bounds,
-                            columns=ROUND_COLS)
+        rounds = features.load(bl.ROUND_INPUTS, [sp], labels=bl.LABEL_COLS,
+                               base=args.base, bounds=bounds)
         st, rr = bl.score_states(rounds, index), bl.round_rows(rounds)
         print(f"  {sp}: {len(rounds):,} round rows, {len(st):,} states, "
               f"{len(rr):,} played rounds", flush=True)
@@ -182,8 +186,8 @@ def main(argv=None) -> int:
     allres = pd.concat(out["results"], ignore_index=True)
     text = render(allres, header)
     out["results"] = allres.to_dict(orient="records")
-    (args.base / "baselines.json").write_text(json.dumps(out, indent=1, default=str))
-    (args.base / "baselines.md").write_text(text, encoding="utf-8")
+    (report / "baselines.json").write_text(json.dumps(out, indent=1, default=str))
+    (report / "baselines.md").write_text(text, encoding="utf-8")
     print(text)
     print(f"\ndone in {time.time() - t0:.0f}s")
     return 0

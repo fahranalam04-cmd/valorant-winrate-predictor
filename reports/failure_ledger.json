@@ -648,7 +648,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "child tables no longer filtered to development matches (valwr/model/holdout.py): guard went red [1 failed in 7.18s]"
+   "mutation": "child tables no longer filtered to development matches (valwr/model/holdout.py): guard went red [1 failed in 10.06s]"
   },
   {
    "id": "H4",
@@ -677,7 +677,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "frozen confirmation list no longer checked against its hash (valwr/model/holdout.py): guard went red [1 failed, 32 warnings in 6.94s]"
+   "mutation": "frozen confirmation list no longer checked against its hash (valwr/model/holdout.py): guard went red [1 failed, 32 warnings in 7.61s]"
   },
   {
    "id": "H7",
@@ -687,7 +687,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "exception path no longer ledgered (tools/score_holdout.py): guard went red [1 failed in 7.11s]"
+   "mutation": "exception path no longer ledgered (tools/score_holdout.py): guard went red [1 failed in 7.10s]"
   },
   {
    "id": "H8",
@@ -697,7 +697,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "configured-database ledger check removed (tools/score_holdout.py): guard went red [1 failed, 501 warnings in 7.48s]"
+   "mutation": "configured-database ledger check removed (tools/score_holdout.py): guard went red [1 failed, 501 warnings in 7.38s]"
   },
   {
    "id": "G1",
@@ -707,7 +707,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "mirror exemption read from the candidate again (tools/gate.py): guard went red [1 failed in 3.43s]"
+   "mutation": "mirror exemption read from the candidate again (tools/gate.py): guard went red [1 failed in 3.37s]"
   },
   {
    "id": "G2",
@@ -727,7 +727,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "baseline learner not refitted by the shuffle check (tools/gate.py): guard went red [1 failed in 1.88s]"
+   "mutation": "baseline learner not refitted by the shuffle check (tools/gate.py): guard went red [1 failed in 1.83s]"
   },
   {
    "id": "G4",
@@ -747,7 +747,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "dropped frozen ids no longer counted (tools/score_holdout.py): guard went red [1 failed in 6.77s]"
+   "mutation": "dropped frozen ids no longer counted (tools/score_holdout.py): guard went red [1 failed in 6.89s]"
   },
   {
    "id": "H10",
@@ -757,7 +757,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "denied tables readable when SQLite names no database (count(*)) (valwr/model/holdout.py): guard went red [1 failed, 7 passed in 39.00s]"
+   "mutation": "denied tables readable when SQLite names no database (count(*)) (valwr/model/holdout.py): guard went red [1 failed, 7 passed in 38.33s]"
   },
   {
    "id": "H11",
@@ -767,7 +767,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "match_players filtered by its own timestamp again (valwr/model/holdout.py): guard went red [1 failed in 5.56s]"
+   "mutation": "match_players filtered by its own timestamp again (valwr/model/holdout.py): guard went red [1 failed in 5.78s]"
   },
   {
    "id": "H12",
@@ -808,7 +808,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "the quarters requirement removed (tools/gate.py): guard went red [1 failed in 1.98s]"
+   "mutation": "the quarters requirement removed (tools/gate.py): guard went red [1 failed in 1.68s]"
   },
   {
    "id": "G7",
@@ -818,7 +818,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "dropped validation ids no longer reported (tools/gate.py): guard went red [1 failed in 2.50s]"
+   "mutation": "dropped validation ids no longer reported (tools/gate.py): guard went red [1 failed in 2.20s]"
   },
   {
    "id": "G8",
@@ -828,7 +828,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "gate runs no longer reach the ledger (tools/gate.py): guard went red [1 failed in 4.34s]"
+   "mutation": "gate runs no longer reach the ledger (tools/gate.py): guard went red [1 failed in 4.40s]"
   },
   {
    "id": "T1",
@@ -857,7 +857,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "guarded-but-red entries no longer caught (test/test_failure_ledger.py): guard went red [1 failed in 0.24s]"
+   "mutation": "guarded-but-red entries no longer caught (test/test_failure_ledger.py): guard went red [1 failed in 0.23s]"
   },
   {
    "id": "H13",
@@ -867,7 +867,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "the CTE refusal dropped from cursor.execute (valwr/model/holdout.py): guard went red [1 failed, 16 passed in 80.27s (0:01:20)]"
+   "mutation": "the CTE refusal dropped from cursor.execute (valwr/model/holdout.py): guard went red [1 failed, 16 passed in 81.14s (0:01:21)]"
   },
   {
    "id": "H14",
@@ -877,7 +877,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "blobopen allowed on the development connection (valwr/model/holdout.py): guard went red [1 failed in 4.64s]"
+   "mutation": "blobopen allowed on the development connection (valwr/model/holdout.py): guard went red [1 failed in 5.24s]"
   },
   {
    "id": "H15",
@@ -887,7 +887,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "the epoch roll's status check removed (valwr/model/holdout.py): guard went red [1 failed in 0.76s]"
+   "mutation": "the epoch roll's status check removed (valwr/model/holdout.py): guard went red [1 failed in 0.53s]"
   },
   {
    "id": "H16",
@@ -897,7 +897,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "client_scores left unshadowed (valwr/model/holdout.py): guard went red [1 failed in 4.92s]"
+   "mutation": "client_scores left unshadowed (valwr/model/holdout.py): guard went red [1 failed in 5.19s]"
   },
   {
    "id": "H17",
@@ -918,7 +918,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "unexplained drops no longer counted (tools/score_holdout.py): guard went red [1 failed in 6.68s]"
+   "mutation": "unexplained drops no longer counted (tools/score_holdout.py): guard went red [1 failed in 6.95s]"
   },
   {
    "id": "L2",
@@ -928,7 +928,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "skipped guards on a full run no longer caught (test/test_failure_ledger.py): guard went red [1 failed in 0.23s]"
+   "mutation": "skipped guards on a full run no longer caught (test/test_failure_ledger.py): guard went red [1 failed in 0.22s]"
   },
   {
    "id": "G9",
@@ -938,7 +938,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "the gate's train-slice record check removed (tools/gate.py): guard went red [1 failed, 3 passed in 9.58s]"
+   "mutation": "the gate's train-slice record check removed (tools/gate.py): guard went red [1 failed, 3 passed in 8.29s]"
   },
   {
    "id": "G10",
@@ -948,7 +948,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "the gate's target-agreement check removed (tools/gate.py): guard went red [1 failed in 2.30s]"
+   "mutation": "the gate's target-agreement check removed (tools/gate.py): guard went red [1 failed in 2.18s]"
   },
   {
    "id": "D3",
@@ -958,7 +958,135 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "the gate's false-PASS count changed without the doc (tools/gate.py): guard went red [1 failed in 1.77s]"
+   "mutation": "the gate's false-PASS count changed without the doc (tools/gate.py): guard went red [1 failed in 1.67s]"
+  },
+  {
+   "id": "H18",
+   "what": "A function registered on the development connection (create_function and kin) was called with holdout rows' values, and a caller's WHERE merged into a child view can be evaluated before the development filter, so a query built to raise on a holdout value reads it one bit at a time (both confirmed on a fixture).",
+   "evidence": "valwr/model/holdout.py::GuardedConnection",
+   "guard": "test/test_holdout.py::test_user_functions_cannot_see_holdout_values",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "uncovered": "The error oracle stays open by decision: the threat model is accident and carelessness, not a determined adversary, and un-flattening the child views would cost index use on millions of rows. test/test_holdout.py::test_known_limit_an_error_oracle_reads_one_bit_through_a_child_view demonstrates it and fails if it is ever closed.",
+   "mutation": "user functions allowed on the development connection (valwr/model/holdout.py): guard went red [1 failed in 4.74s]"
+  },
+  {
+   "id": "H19",
+   "what": "Analysis code could step around every GuardedConnection refusal at the sqlite3 level: its own sqlite3.connect, sqlite3.Connection.execute(conn, ...), super(GuardedConnection, conn), or a hand-built Cursor.",
+   "evidence": "test/test_holdout.py::RAW_SQLITE_ALLOWED",
+   "guard": "test/test_holdout.py::test_nothing_steps_around_the_guarded_connection_at_the_sqlite3_level",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "a guarded tool keeping its own sqlite3.connect (tools/measure_streaks.py): guard went red [1 failed in 0.83s]"
+  },
+  {
+   "id": "H20",
+   "what": "validate_epoch accepted a next epoch whose prospective window started inside the already-scored one, or whose confirmation window stopped short of it.",
+   "evidence": "valwr/model/holdout.py::validate_epoch",
+   "guard": "test/test_holdout.py::test_an_epoch_roll_may_not_reuse_the_scored_prospective_window",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "a new prospective window allowed inside the scored one (valwr/model/holdout.py): guard went red [1 failed in 0.55s]"
+  },
+  {
+   "id": "S3",
+   "what": "The scorer chose the set by full eligibility, which reads whether each match has a winner, before writing the look line, while its refusals said nothing was read.",
+   "evidence": "tools/score_holdout.py::candidate_ids",
+   "guard": "test/test_holdout.py::test_nothing_before_the_look_line_reads_a_winner",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "eligibility (the winner column) read before the look line (tools/score_holdout.py): guard went red [1 failed in 6.83s]"
+  },
+  {
+   "id": "S4",
+   "what": "Look numbers were counted then appended with no lock, so two scorers started together could both write look #n.",
+   "evidence": "valwr/model/holdout.py::append_look",
+   "guard": "test/test_holdout.py::test_concurrent_looks_get_distinct_consecutive_numbers",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "look numbers no longer checked before a look is added (valwr/model/holdout.py): guard went red [1 failed in 0.86s]"
+  },
+  {
+   "id": "G11",
+   "what": "The gate's fit check passed any model name missing from serving.COMPONENTS and ignored the bundle's own fitted_on_validation record.",
+   "evidence": "tools/gate.py::evaluate_gate",
+   "guard": "test/test_gate.py::test_the_gate_refuses_what_it_cannot_place_or_what_the_bundle_admits",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "the bundle's fitted_on_validation record ignored (tools/gate.py): guard went red [1 failed, 2 passed in 4.31s]"
+  },
+  {
+   "id": "G12",
+   "what": "A gate run that raised inside evaluate_gate (or on loading a bundle) never reached the gate ledger, so crashed attempts went uncounted.",
+   "evidence": "tools/gate.py::main",
+   "guard": "test/test_gate.py::test_a_gate_run_that_crashes_is_still_ledgered",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "crashed gate runs no longer ledgered (tools/gate.py): guard went red [1 failed in 2.21s]"
+  },
+  {
+   "id": "G13",
+   "what": "The gate cut the validation slice at whatever boundaries the matrix recorded, not this epoch's constants.",
+   "evidence": "tools/gate.py::boundary_problems",
+   "guard": "test/test_gate.py::test_the_gate_takes_its_boundaries_from_the_epoch_not_the_matrix",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "the matrix's own boundaries trusted again (tools/gate.py): guard went red [1 failed in 2.64s]"
+  },
+  {
+   "id": "L3",
+   "what": "The status check let a passing parametrized case mask a skipped one, and treated a ledger guard that was never collected as a subset run rather than a failure of the full run.",
+   "evidence": "test/conftest.py::pytest_runtest_logreport",
+   "guard": "test/test_failure_ledger.py::test_a_skipped_case_is_not_masked_by_a_passing_one",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "a passing case masking a skipped one again (test/conftest.py): guard went red [1 failed in 0.21s]"
+  },
+  {
+   "id": "I1",
+   "what": "The sealed in-match data could be read around the scanner: read_parquet or pyarrow.dataset on the extraction root (sealed/ sits beneath it), a reader helper in another module, 'seal' + 'ed', or a test reading the root.",
+   "evidence": "valwr/inmatch/extract.py::_layout",
+   "guard": "test/test_inmatch_sealed.py::test_no_module_reads_the_in_match_parquet_or_names_the_sealed_area_without_leave",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": false
+  },
+  {
+   "id": "I2",
+   "what": "Sealed-period tallies (later-match QC counters) sat in the shared checkpoint and were printed by --summary; a count of sealed rows is itself a small repeated look.",
+   "evidence": "tools/inmatch_extract.py",
+   "guard": "test/test_inmatch_extract.py::test_the_summary_and_the_checkpoint_carry_no_later_match_tallies",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": false
+  },
+  {
+   "id": "I3",
+   "what": "In-match features were checked by name only: df.assign(lag1_post_winner=df.post_winner) or a rename passed.",
+   "evidence": "valwr/inmatch/features.py::RoundFrame",
+   "guard": "test/test_inmatch_features.py::test_an_assigned_or_renamed_column_cannot_reach_a_model",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": false
+  },
+  {
+   "id": "I4",
+   "what": "lag_post returned the same round's value when a (match_id, round_no) pair was duplicated.",
+   "evidence": "valwr/inmatch/features.py",
+   "guard": "test/test_inmatch_features.py::test_a_duplicated_match_round_raises_instead_of_lagging_onto_itself",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "duplicated (match_id, round_no) no longer refused (valwr/inmatch/features.py): guard went red [1 failed in 0.71s]"
   }
  ]
 }

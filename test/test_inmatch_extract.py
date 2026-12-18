@@ -1,20 +1,25 @@
 """In-match extraction: sides, the future, surrenders, overtime, duplicates.
 
 Every fixture is synthetic (valwr/inmatch/synthetic.py); nothing here opens
-the real database.
+the real database. Extracted output is checked only through split.load,
+extract.row_counts and the checkpoint -- no Parquet reader here (see
+test/test_inmatch_sealed.py) -- plus extract's two counts-only helpers for
+the sealed area, allow-listed there.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import pathlib
+import re
 import sqlite3
 import zlib
 
 import pyarrow as pa
-import pyarrow.dataset as ds
 import pytest
 
-from valwr.inmatch import extract
+from valwr.inmatch import extract, split
 from valwr.inmatch.synthetic import (build_match, standard_attackers, swap_teams,
                                      truncate_after)
 
@@ -219,9 +224,12 @@ def _db(path, responses):
     return f"file:{path.as_posix()}?mode=ro"
 
 
-def _count(out, name, area="development"):
-    files = [str(f) for f in (out / area / name).glob("*.parquet")]
-    return ds.dataset(files, format="parquet").count_rows() if files else 0
+def _dev(tmp_path):
+    return extract.development_dir(tmp_path / "out")
+
+
+def _count(dev, name):
+    return extract.row_counts(dev)[name]
 
 
 def test_a_match_in_two_raw_responses_is_extracted_once(tmp_path):
@@ -231,8 +239,8 @@ def test_a_match_in_two_raw_responses_is_extracted_once(tmp_path):
         ("/valorant/v4/by-puuid/matches/na/pc/y", [b]),
         ("/valorant/v4/match/na/B", b),                # the single-match shape
     ])
-    ck = extract.run(uri, tmp_path / "out", log=lambda *_: None)
-    assert _count(tmp_path / "out", "match_index") == 2
+    ck = extract.run(uri, _dev(tmp_path), log=lambda *_: None)
+    assert _count(_dev(tmp_path), "match_index") == 2
     assert ck["counters"]["_all"]["duplicate_copies"] == 2
     assert ck["counters"]["_all"]["duplicate_copies_differing"] == 0
 
@@ -240,10 +248,10 @@ def test_a_match_in_two_raw_responses_is_extracted_once(tmp_path):
 def test_an_interrupted_run_resumes_without_duplicating(tmp_path):
     ms = [build_match(f"M{i}", started_at=1790000000 + i) for i in range(6)]
     uri = _db(tmp_path / "raw.db", [("/x/matches/y", [m, ms[0]]) for m in ms])
-    out = tmp_path / "out"
+    out = _dev(tmp_path)
     extract.run(uri, out, stop_after=2, log=lambda *_: None)
     # A crash after writing a part but before the checkpoint leaves an orphan.
-    orphan = out / "development" / "rounds" / "part-00099.parquet"
+    orphan = out / "rounds" / "part-00099.parquet"
     orphan.write_bytes(b"junk")
     extract.run(uri, out, log=lambda *_: None)
     assert not orphan.exists()
@@ -252,9 +260,9 @@ def test_an_interrupted_run_resumes_without_duplicating(tmp_path):
 
 
 def test_the_extractor_refuses_a_checkpoint_from_another_schema(tmp_path):
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "_checkpoint.json").write_text(json.dumps({"schema_version": -1}))
+    out = _dev(tmp_path)
+    out.mkdir(parents=True)
+    (out.parent / "_checkpoint.json").write_text(json.dumps({"schema_version": -1}))
     with pytest.raises(RuntimeError):
         extract.load_checkpoint(out)
 
@@ -272,7 +280,6 @@ def test_swapped_team_labels_swap_every_side_and_score():
 
 
 def test_a_later_copy_with_different_round_winners_is_recorded(tmp_path):
-    import pyarrow.parquet as pq
     a = build_match("A")
     changed = build_match("A")
     changed["rounds"][3]["winning_team"] = "Red"       # disagrees with copy 1
@@ -280,15 +287,17 @@ def test_a_later_copy_with_different_round_winners_is_recorded(tmp_path):
     same["rounds"][0]["ceremony"] = "Other"            # differs, but not in content
     uri = _db(tmp_path / "raw.db", [("/x/matches/y", [a]), ("/x/matches/z", [same]),
                                     ("/x/matches/w", [changed])])
-    out = tmp_path / "out"
+    out = _dev(tmp_path)
     ck = extract.run(uri, out, log=lambda *_: None)
     assert ck["counters"]["_all"]["duplicate_copies"] == 2
     assert ck["counters"]["_all"]["duplicate_copies_differing"] == 1
-    d = pq.read_table(out / "development" / "dedup.parquet").to_pylist()
-    assert d == [{"match_id": "A", "started_at": 1790000000, "kept_raw_id": 1,
-                  "n_copies": 3, "last_raw_id": 3, "later_copy_differs": True}]
-    idx = pq.read_table(out / "development" / "match_index").to_pylist()
-    assert idx[0]["raw_id"] == 1 and idx[0]["content_hash"] == extract.content_hash(a)
+    idx = split.load("match_index", base=out, eligible_only=False)
+    assert len(idx) == 1
+    row = idx.iloc[0]
+    assert (str(row["match_id"]), int(row["started_at"]), int(row["kept_raw_id"]),
+            int(row["n_copies"]), int(row["last_raw_id"]), bool(row["later_copy_differs"])) \
+        == ("A", 1790000000, 1, 3, 3, True)
+    assert int(row["raw_id"]) == 1 and row["content_hash"] == extract.content_hash(a)
 
 
 def test_the_content_hash_ignores_everything_but_winners_and_final_score():
@@ -307,7 +316,7 @@ def test_a_match_that_breaks_the_extractor_is_quarantined_and_the_run_goes_on(tm
     uri = _db(tmp_path / "raw.db", [("/x/matches/y", [good[0], bad]),
                                     ("/x/matches/y", [good[1]]),
                                     ("/x/matches/y", [good[2]])])
-    out = tmp_path / "out"
+    out = _dev(tmp_path)
 
     def fragile(m):
         if m["metadata"]["match_id"] == "BAD":
@@ -318,7 +327,7 @@ def test_a_match_that_breaks_the_extractor_is_quarantined_and_the_run_goes_on(tm
     assert _count(out, "match_index") == 3
     assert ck["counters"]["_all"]["quarantined"] == 1
     assert ck["last_raw_id"] == 3
-    q = [json.loads(x) for x in (out / "quarantine.jsonl").read_text().splitlines()]
+    q = [json.loads(x) for x in (out.parent / "quarantine.jsonl").read_text().splitlines()]
     assert q == [{"raw_id": 1, "match_id": "BAD",
                   "error": "KeyError: 'something unforeseen'"}]
 
@@ -328,16 +337,89 @@ def test_rows_of_later_matches_are_written_to_a_separate_area(tmp_path):
     early = build_match("E", started_at=DEVELOPMENT_END - 10)
     late = build_match("L", started_at=DEVELOPMENT_END)
     uri = _db(tmp_path / "raw.db", [("/x/matches/y", [early, late])])
-    out = tmp_path / "out"
+    out = _dev(tmp_path)
     extract.run(uri, out, log=lambda *_: None)
-    counts = extract.row_counts(out)
     n_rounds = len(early["rounds"])
-    assert counts["development"] == {"rounds": n_rounds, "events": counts["development"]["events"],
-                                     "match_index": 1}
-    assert counts[extract.SEALED_SUBDIR]["match_index"] == 1
-    assert counts[extract.SEALED_SUBDIR]["rounds"] == n_rounds
-    # No later row anywhere under the development directory.
-    import pyarrow.parquet as pq
-    for name in ("rounds", "events", "match_index"):
-        t = pq.read_table(out / "development" / name)
-        assert max(t.column("started_at").to_pylist()) < DEVELOPMENT_END
+    dev = extract.row_counts(out)
+    # Exactly the early match in the development directory...
+    assert dev["match_index"] == 1 and dev["rounds"] == n_rounds
+    # ...and the later one beside it (counted from metadata, never read).
+    later = extract._sealed_row_counts(out)
+    assert later["match_index"] == 1 and later["rounds"] == n_rounds
+    assert list(split.load("match_index", base=out, eligible_only=False)["match_id"]) == ["E"]
+
+
+def test_the_extractor_takes_a_development_directory_only(tmp_path):
+    with pytest.raises(ValueError, match="development directory"):
+        extract.run("file:x?mode=ro", tmp_path / "out", log=lambda *_: None)
+
+
+def _summary_tool():
+    path = pathlib.Path(__file__).resolve().parent.parent / "tools" / "inmatch_extract.py"
+    spec = importlib.util.spec_from_file_location("inmatch_extract_tool", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_summary_and_the_checkpoint_carry_no_later_match_tallies(tmp_path, capsys):
+    from valwr.model.holdout import DEVELOPMENT_END
+    early = build_match("E", started_at=DEVELOPMENT_END - 10)
+    # Seven later matches, so their totals are distinctive numbers.
+    late = [build_match(f"L{i}", started_at=DEVELOPMENT_END + i) for i in range(7)]
+    uri = _db(tmp_path / "raw.db", [("/x/matches/y", [early, *late])])
+    out = _dev(tmp_path)
+    ck = extract.run(uri, out, log=lambda *_: None)
+    # The checkpoint holds development and raw-layer counters only, and no
+    # total to subtract the development count from.
+    assert set(ck["counters"]) == {"development", "_all"}
+    assert not {"matches", "match_objects"} & set(ck["counters"]["_all"])
+    assert ck["counters"]["development"]["matches"] == 1
+    on_disk = json.loads((out.parent / "_checkpoint.json").read_text())
+    assert set(on_disk["counters"]) == {"development", "_all"}
+    # The later matches' counters were kept, in the sealed directory.
+    later = extract._sealed_counters(out)
+    assert later["counters"]["later"]["matches"] == 7 and not later["inexact"]
+    assert later["counters"]["raw_totals"]["match_objects"] == 8
+    later_rows = extract._sealed_row_counts(out)
+    assert later_rows["match_index"] == 7
+
+    capsys.readouterr()
+    _summary_tool().summary(out)
+    text = capsys.readouterr().out
+    assert "not_development" not in text and "sealed" not in text.lower()
+    dev_rows = extract.row_counts(out)
+    for n in (later_rows["rounds"], later_rows["events"],
+              later_rows["rounds"] + dev_rows["rounds"],
+              later_rows["events"] + dev_rows["events"],
+              later["counters"]["later"]["rounds_played"], 8):
+        assert not re.search(rf"(?<![\d,]){n:,}(?![\d,])", text), n
+    assert "| distinct competitive matches | 1 |" in text
+
+
+def test_a_legacy_checkpoint_has_its_later_match_counters_moved_out(tmp_path, capsys):
+    early = build_match("E")
+    uri = _db(tmp_path / "raw.db", [("/x/matches/y", [early])])
+    out = _dev(tmp_path)
+    out.mkdir(parents=True)
+    legacy = {"schema_version": extract.SCHEMA_VERSION, "last_raw_id": 0,
+              "next_part": 0, "started": 0,
+              "counters": {"_all": {"responses": 5, "matches": 12,
+                                    "match_objects": 14},
+                           "development": {"matches": 3},
+                           "not_development": {"matches": 9, "rounds_played": 171}}}
+    (out.parent / "_checkpoint.json").write_text(json.dumps(legacy))
+    capsys.readouterr()
+    _summary_tool().summary(out)                  # read-only: nothing moved yet...
+    text = capsys.readouterr().out
+    raw = text.split("Raw layer")[1]
+    assert "171" not in text and "12" not in raw and "14" not in raw
+    extract.run(uri, out, log=lambda *_: None)      # ...the next run moves it
+    ck = json.loads((out.parent / "_checkpoint.json").read_text())
+    assert set(ck["counters"]) == {"development", "_all"}
+    assert "matches" not in ck["counters"]["_all"]
+    assert not {"matches", "match_objects"} & set(ck["counters"]["_all"])
+    assert ck["counters"]["development"]["matches"] == 4
+    later = extract._sealed_counters(out)["counters"]
+    assert later["later"] == {"matches": 9, "rounds_played": 171}
+    assert later["raw_totals"] == {"match_objects": 15}     # 14 legacy + 1 new

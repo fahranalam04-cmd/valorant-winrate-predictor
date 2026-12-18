@@ -6,12 +6,17 @@ checkpoint -- see valwr/store/normalize.py). Output goes to part files plus a
 checkpoint holding the last raw id read, so an interrupted run resumes where
 it stopped and a re-run later picks up only what the crawler added since.
 
-**Two physically separate areas.** Rows of development matches (started
-before `DEVELOPMENT_END`) go under `<out>/development/`; every other row
-goes under `<out>/sealed/`. Analysis reads only through
-`valwr.inmatch.split.load`, which knows only the development directory.
-The sealed directory is named in this module alone and may be read only by
-a scorer listed in `holdout.READERS` (test/test_inmatch_sealed.py).
+**Two physically separate areas.** Every public function here takes the
+*development directory* (`split.DEFAULT_DIR` by default, which must be named
+`development`). Rows of development matches (started before
+`DEVELOPMENT_END`) go there; every other row goes to a sibling directory
+whose path is built in exactly one place, `_layout`. The checkpoint and the
+quarantine log sit in the parent of the two, so the on-disk layout is
+`<root>/{_checkpoint.json, quarantine.jsonl, development/, <sealed>/}`.
+Quality counters of later matches are kept in the sealed directory, not in
+the shared checkpoint, and nothing here reports them. Analysis reads only
+through `valwr.inmatch.split.load`, which knows only the development
+directory; test/test_inmatch_sealed.py fails any other reader.
 
 **Duplicates.** Every match appears in several responses (each of its ten
 players' match lists). The first copy (lowest raw id) is kept and its raw id
@@ -70,7 +75,7 @@ from pathlib import Path
 from typing import Any
 
 from valwr.inmatch.features import ECON
-from valwr.inmatch.split import DEFAULT_DIR, DEV_SUBDIR
+from valwr.inmatch.split import DEFAULT_DIR
 from valwr.model.holdout import is_development
 from valwr.store import normalize
 
@@ -88,11 +93,29 @@ RESULT_DEFUSE = "Defuse"
 RESULT_UNKNOWN_POST_PLANT = "UnknownPostPlant"
 RESULT_SURRENDER = "Surrendered"
 
-# Everything that is not development data. Named here and nowhere else
-# outside holdout.READERS; test/test_inmatch_sealed.py enforces it.
-SEALED_SUBDIR = "sealed"
-AREAS = (DEV_SUBDIR, SEALED_SUBDIR)
+# The name every development directory must have.
+DEV_SUBDIR = DEFAULT_DIR.name
 DATASETS = ("rounds", "events", "match_index")
+
+
+def _layout(dev: Path = DEFAULT_DIR) -> tuple[Path, Path, Path]:
+    """(root, development dir, sealed dir) for a development directory.
+
+    The one place the directory holding every non-development row is named.
+    test/test_inmatch_sealed.py checks that no other code in this package
+    builds it and that no public constant names it or its parent.
+    """
+    dev = Path(dev)
+    if dev.name != DEV_SUBDIR:
+        raise ValueError(f"{dev} is not a development directory (its name "
+                         f"must be {DEV_SUBDIR!r})")
+    return dev.parent, dev, dev.parent / "sealed"
+
+
+def development_dir(root: Path) -> Path:
+    """The development directory of an extraction rooted at `root` (for a
+    fresh extraction in a temporary directory)."""
+    return Path(root) / DEV_SUBDIR
 
 # Bump when a column's meaning changes; a checkpoint from another version is
 # refused rather than silently mixed with new parts.
@@ -569,15 +592,20 @@ FLUSH_EVENTS = 250_000     # write a part once this many event rows are buffered
 FLUSH_IDS = 2_000
 
 
-def area_of(started_at: int) -> str:
-    return DEV_SUBDIR if is_development(started_at) else SEALED_SUBDIR
+def _areas(out: Path) -> tuple[Path, Path]:
+    """(development dir, sealed dir)."""
+    _, dev, sealed = _layout(out)
+    return dev, sealed
 
 
 def _ckpt_path(out: Path) -> Path:
-    return out / "_checkpoint.json"
+    return _layout(out)[0] / "_checkpoint.json"
 
 
-def load_checkpoint(out: Path) -> dict:
+def load_checkpoint(out: Path = DEFAULT_DIR) -> dict:
+    """The run's checkpoint: raw-id progress, raw-layer counters (`_all`) and
+    development quality counters (`development`). Nothing about later
+    matches is kept here."""
     p = _ckpt_path(out)
     if p.exists():
         ck = json.loads(p.read_text())
@@ -596,6 +624,51 @@ def _save_checkpoint(out: Path, ck: dict) -> None:
     os.replace(tmp, _ckpt_path(out))
 
 
+# Quality counters of later matches: in the sealed directory, never printed.
+_LATER_QC = "_qc_counters.json"
+# A checkpoint written before they moved kept them under this key...
+_LEGACY_LATER_KEY = "not_development"
+# Raw-layer totals from which, minus the development count, the later-match
+# count follows (distinct matches = match objects - duplicates - skipped).
+# Kept beside the later-match counters instead of in the checkpoint.
+_TOTAL_KEYS = ("matches", "match_objects")
+
+
+def _later_qc_path(out: Path) -> Path:
+    return _areas(out)[1] / _LATER_QC
+
+
+def _load_later_qc(out: Path) -> dict:
+    p = _later_qc_path(out)
+    if p.exists():
+        return json.loads(p.read_text())
+    return {"through_raw_id": 0, "counters": {}, "inexact": False}
+
+
+def _save_later_qc(out: Path, rec: dict) -> None:
+    p = _later_qc_path(out)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rec, indent=1, sort_keys=True))
+    os.replace(tmp, p)
+
+
+def _migrate_legacy_counters(out: Path, ck: dict, later: dict) -> bool:
+    """Move a pre-split checkpoint's later-match counters into the sealed
+    directory and drop its total match count. True if anything moved."""
+    moved = ck["counters"].pop(_LEGACY_LATER_KEY, None)
+    raw = ck["counters"].get("_all", {})
+    totals = {k: raw.pop(k) for k in _TOTAL_KEYS if k in raw}
+    if moved is None and not totals:
+        return False
+    if moved:
+        _add(later["counters"], "later", Counter(moved))
+    totals.pop("matches", None)             # = development + later: redundant
+    if totals:
+        _add(later["counters"], "raw_totals", Counter(totals))
+    later["through_raw_id"] = ck["last_raw_id"]
+    return True
+
+
 def _part_number(f: Path) -> int | None:
     try:
         return int(f.name.split("-")[1].split(".")[0])
@@ -606,9 +679,9 @@ def _part_number(f: Path) -> int | None:
 def _drop_orphans(out: Path, next_part: int) -> int:
     """Part files numbered at or past the checkpoint came from a crashed flush."""
     n = 0
-    for area in AREAS:
+    for area in _areas(out):
         for ds in DATASETS:
-            for f in (out / area / ds).glob("part-*.parquet*"):
+            for f in (area / ds).glob("part-*.parquet*"):
                 num = _part_number(f)
                 if num is not None and num >= next_part:
                     f.unlink()
@@ -621,13 +694,13 @@ def _load_seen(out: Path) -> dict[str, list]:
     later_copy_differs], rebuilt from what is on disk."""
     import pyarrow.parquet as pq
     seen: dict[str, list] = {}
-    for area in AREAS:
-        for f in sorted((out / area / "match_index").glob("part-*.parquet")):
+    for area in _areas(out):
+        for f in sorted((area / "match_index").glob("part-*.parquet")):
             t = pq.read_table(f, columns=["match_id", "started_at", "raw_id",
                                           "content_hash"])
             for mid, st, rid, h in zip(*(t.column(c).to_pylist() for c in t.column_names)):
                 seen[mid] = [st, rid, h, 1, rid, False]
-        d = out / area / "dedup.parquet"
+        d = area / "dedup.parquet"
         if d.exists():
             t = pq.read_table(d)
             cols = {c: t.column(c).to_pylist() for c in t.column_names}
@@ -642,8 +715,8 @@ def _load_seen(out: Path) -> dict[str, list]:
 def _write_dedup(out: Path, seen: dict[str, list], schema) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
-    for area in AREAS:
-        rows = [(mid, v) for mid, v in seen.items() if area_of(v[0]) == area]
+    for dev_area, area in zip((True, False), _areas(out)):
+        rows = [(mid, v) for mid, v in seen.items() if is_development(v[0]) == dev_area]
         if not rows:
             continue
         table = pa.Table.from_pydict({
@@ -651,14 +724,14 @@ def _write_dedup(out: Path, seen: dict[str, list], schema) -> None:
             "kept_raw_id": [v[1] for _, v in rows], "n_copies": [v[3] for _, v in rows],
             "last_raw_id": [v[4] for _, v in rows],
             "later_copy_differs": [v[5] for _, v in rows]}, schema=schema)
-        path = out / area / "dedup.parquet"
+        path = area / "dedup.parquet"
         tmp = path.with_suffix(".parquet.tmp")
         pq.write_table(table, tmp, compression="zstd")
         os.replace(tmp, path)
 
 
 def _quarantine(out: Path, raw_id: int, match_id, err: BaseException) -> None:
-    with open(out / "quarantine.jsonl", "a", encoding="utf-8") as f:
+    with open(_layout(out)[0] / "quarantine.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({"raw_id": raw_id, "match_id": match_id,
                             "error": f"{type(err).__name__}: {err}"[:500]}) + "\n")
 
@@ -672,19 +745,28 @@ def _add(counters: dict, name: str, qc: Counter) -> None:
 def run(db_uri: str = DB_URI, out: Path = DEFAULT_DIR, *, max_id: int | None = None,
         stop_after: int | None = None, log=print, extract=None) -> dict:
     """Extract everything after the checkpoint up to `max_id` (default: the
-    table's max id when the run starts). `stop_after` caps raw ids processed,
-    for smoke runs; `extract` replaces `extract_match` (tests). Returns the
-    final checkpoint."""
+    table's max id when the run starts). `out` is the development directory;
+    see `_layout`. `stop_after` caps raw ids processed, for smoke runs;
+    `extract` replaces `extract_match` (tests). Returns the final checkpoint.
+    Progress lines count development matches only."""
     import pyarrow.parquet as pq
 
     extract = extract or extract_match
     out = Path(out)
-    for area in AREAS:
+    dev_dir, later_dir = _areas(out)
+    for area in (dev_dir, later_dir):
         for ds in DATASETS:
-            (out / area / ds).mkdir(parents=True, exist_ok=True)
+            (area / ds).mkdir(parents=True, exist_ok=True)
     ck = load_checkpoint(out)
+    later = _load_later_qc(out)
+    if later["through_raw_id"] != ck["last_raw_id"] and later["counters"]:
+        later["inexact"] = True          # a crash between the two saves
+    if _migrate_legacy_counters(out, ck, later):
+        _save_later_qc(out, later)
+        _save_checkpoint(out, ck)
     orphans = _drop_orphans(out, ck["next_part"])
     seen = _load_seen(out)
+    n_dev = sum(1 for v in seen.values() if is_development(v[0]))
     schemas = _schemas()
     conn = sqlite3.connect(db_uri, uri=True)
     conn.execute("PRAGMA query_only = 1")
@@ -693,41 +775,48 @@ def run(db_uri: str = DB_URI, out: Path = DEFAULT_DIR, *, max_id: int | None = N
     if stop_after is not None:
         max_id = min(max_id, ck["last_raw_id"] + stop_after)
     log(f"resume from raw id {ck['last_raw_id']:,} to {max_id:,}; "
-        f"{len(seen):,} matches already extracted; {orphans} orphan parts dropped")
+        f"{n_dev:,} development matches already extracted; {orphans} orphan "
+        f"parts dropped")
 
     def fresh():
-        return {a: {d: _Buffer(schemas[d]) for d in DATASETS} for a in AREAS}
+        return {a: {d: _Buffer(schemas[d]) for d in DATASETS} for a in (True, False)}
 
     bufs = fresh()
     pending = Counter()           # raw-layer counters since last flush
-    pending_win: dict[str, Counter] = defaultdict(Counter)
+    pending_totals = Counter()    # raw totals that would give away a later count
+    pending_dev, pending_later = Counter(), Counter()
     last_id = ck["last_raw_id"]
     t0, done_ids = time.time(), 0
     flushed_at = last_id
 
     def n_events():
-        return sum(bufs[a]["events"].n for a in AREAS)
+        return sum(bufs[a]["events"].n for a in bufs)
 
     def flush(upto: int) -> None:
         part = ck["next_part"]
-        for area in AREAS:
-            for name, buf in bufs[area].items():
+        for dev_area, area in zip((True, False), (dev_dir, later_dir)):
+            for name, buf in bufs[dev_area].items():
                 if buf.n:
-                    path = out / area / name / f"part-{part:05d}.parquet"
+                    path = area / name / f"part-{part:05d}.parquet"
                     tmp = path.with_suffix(".parquet.tmp")
                     pq.write_table(buf.table(), tmp, compression="zstd")
                     os.replace(tmp, path)
         _write_dedup(out, seen, schemas["dedup"])
-        for w, qc in pending_win.items():
-            _add(ck["counters"], w, qc)
+        _add(ck["counters"], "development", pending_dev)
         _add(ck["counters"], "_all", pending)
+        _add(later["counters"], "later", pending_later)
+        _add(later["counters"], "raw_totals", pending_totals)
+        later["through_raw_id"] = upto
         ck["last_raw_id"] = upto
         ck["next_part"] = part + 1
         ck["updated"] = int(time.time())
+        _save_later_qc(out, later)
         _save_checkpoint(out, ck)
         bufs.update(fresh())
         pending.clear()
-        pending_win.clear()
+        pending_dev.clear()
+        pending_later.clear()
+        pending_totals.clear()
 
     lo = last_id + 1
     while lo <= max_id:
@@ -748,7 +837,7 @@ def run(db_uri: str = DB_URI, out: Path = DEFAULT_DIR, *, max_id: int | None = N
             for m in ([data] if isinstance(data, dict) else data or []):
                 if not isinstance(m, dict):
                     continue
-                pending["match_objects"] += 1
+                pending_totals["match_objects"] += 1
                 md = m.get("metadata") or {}
                 mid = md.get("match_id")
                 if (md.get("queue") or {}).get("id") != "competitive":
@@ -780,15 +869,17 @@ def run(db_uri: str = DB_URI, out: Path = DEFAULT_DIR, *, max_id: int | None = N
                     continue
                 idx["raw_id"] = rid
                 seen[mid] = [idx["started_at"], rid, idx["content_hash"], 1, rid, False]
-                area = area_of(idx["started_at"])
-                bufs[area]["match_index"].extend([idx])
-                bufs[area]["rounds"].extend(rr)
-                bufs[area]["events"].extend(ee)
-                # Quality counts are kept apart for development matches;
-                # nothing else is labelled.
-                pending_win["development" if area == DEV_SUBDIR
-                            else "not_development"].update(qc)
-                pending["matches"] += 1
+                dev_area = is_development(idx["started_at"])
+                bufs[dev_area]["match_index"].extend([idx])
+                bufs[dev_area]["rounds"].extend(rr)
+                bufs[dev_area]["events"].extend(ee)
+                # Quality counts of development matches go to the checkpoint;
+                # those of later matches to the sealed directory, unreported.
+                if dev_area:
+                    pending_dev.update(qc)
+                    n_dev += 1
+                else:
+                    pending_later.update(qc)
         done_ids += hi - lo + 1
         last_id = hi
         lo = hi + 1
@@ -797,25 +888,41 @@ def run(db_uri: str = DB_URI, out: Path = DEFAULT_DIR, *, max_id: int | None = N
             flushed_at = last_id
             rate = done_ids / max(time.time() - t0, 1e-9)
             eta = (max_id - last_id) / max(rate, 1e-9)
-            log(f"  raw id {last_id:,}/{max_id:,}  {len(seen):,} matches  "
+            log(f"  raw id {last_id:,}/{max_id:,}  {n_dev:,} development matches  "
                 f"part {ck['next_part'] - 1}  {rate:.1f} ids/s  "
                 f"eta {eta / 60:.0f} min")
-    if any(b.n for a in AREAS for b in bufs[a].values()) or pending:
+    if any(b.n for a in bufs for b in bufs[a].values()) or pending:
         flush(last_id)
     ck["finished_through"] = last_id
     _save_checkpoint(out, ck)
     conn.close()
-    log(f"done through raw id {last_id:,}; {len(seen):,} distinct matches")
+    log(f"done through raw id {last_id:,}; {n_dev:,} distinct development matches")
     return ck
 
 
-def row_counts(out: Path = DEFAULT_DIR) -> dict[str, dict[str, int]]:
-    """Rows per dataset per area, from Parquet metadata (no rows read)."""
+def _count_rows(area: Path) -> dict[str, int]:
     import pyarrow.dataset as ds
-    counts: dict[str, dict[str, int]] = {}
-    for area in AREAS:
-        for name in DATASETS:
-            files = sorted(str(f) for f in (Path(out) / area / name).glob("*.parquet"))
-            n = ds.dataset(files, format="parquet").count_rows() if files else 0
-            counts.setdefault(area, {})[name] = n
+    counts: dict[str, int] = {}
+    for name in DATASETS:
+        files = sorted(str(f) for f in (area / name).glob("*.parquet"))
+        counts[name] = ds.dataset(files, format="parquet").count_rows() if files else 0
     return counts
+
+
+def row_counts(out: Path = DEFAULT_DIR) -> dict[str, int]:
+    """Rows per dataset in the development directory, from Parquet metadata
+    (no rows read). Later matches are not counted: a row count is a look."""
+    return _count_rows(_areas(out)[0])
+
+
+def _sealed_row_counts(out: Path) -> dict[str, int]:
+    """Rows per dataset in the sealed directory. For tests on a synthetic
+    extraction only, to prove later matches are routed there; never printed
+    and allow-listed by name in test/test_inmatch_sealed.py."""
+    return _count_rows(_areas(out)[1])
+
+
+def _sealed_counters(out: Path) -> dict:
+    """The later-match quality record. Tests on a synthetic extraction only,
+    like `_sealed_row_counts`."""
+    return _load_later_qc(out)

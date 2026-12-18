@@ -1,18 +1,20 @@
 """Extract round, event and match-index Parquet for the in-match model.
 
     .venv/Scripts/python.exe tools/inmatch_extract.py            # full / resume
-    .venv/Scripts/python.exe tools/inmatch_extract.py --stop-after 200 --out X
+    .venv/Scripts/python.exe tools/inmatch_extract.py --stop-after 200 --out X/development
     .venv/Scripts/python.exe tools/inmatch_extract.py --summary  # counts only
 
-Reads the crawler's database strictly read-only and is safe to interrupt:
-re-running resumes from the checkpoint in the output directory. Single
-process, bounded memory. See valwr/inmatch/extract.py and docs/INMATCH.md.
+`--out` is the development directory (named `development`); the checkpoint
+sits in its parent. Reads the crawler's database strictly read-only and is
+safe to interrupt: re-running resumes from the checkpoint. Single process,
+bounded memory. `--summary` reports development matches and the raw layer
+only: no count of later matches, not even a row count. See
+valwr/inmatch/extract.py and docs/INMATCH.md.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -29,11 +31,17 @@ def _log(msg: str) -> None:
 def summary(out: Path) -> None:
     ck = extract.load_checkpoint(out)
     print(f"checkpoint: last raw id {ck['last_raw_id']:,}, parts {ck['next_part']}")
-    for area, counts in extract.row_counts(out).items():
-        for name, n in counts.items():
-            print(f"  {area:<12} {name:<12} {n:>12,} rows")
-    print(json.dumps(ck["counters"].get("_all", {}), indent=1, sort_keys=True))
+    for name, n in extract.row_counts(out).items():
+        print(f"  development  {name:<12} {n:>12,} rows")
     print(qc_markdown(ck))
+
+
+# Raw-layer counters safe to print: none counts later matches on its own,
+# and no combination of them with a development count gives one. A legacy
+# checkpoint's totals ("matches", "match_objects") are left out.
+RAW_ROWS = ("responses", "undecodable_responses",
+            "non_competitive_objects", "duplicate_copies",
+            "duplicate_copies_differing", "unparseable_matches", "quarantined")
 
 
 QC_ROWS = [
@@ -80,12 +88,13 @@ def qc_markdown(ck: dict) -> str:
     """Quality and side-evidence tables for development matches only: nothing
     at or after DEVELOPMENT_END is tabulated."""
     c = ck["counters"].get("development", {})
-    a = ck["counters"].get("_all", {})
+    a = {k: v for k, v in ck["counters"].get("_all", {}).items() if k in RAW_ROWS}
     out = ["\nData quality, development matches\n", "| count | value |", "|---|---|"]
     out += [f"| {label} | {c.get(k, 0):,} |" for k, label in QC_ROWS]
     out += ["", "Side evidence, development matches\n", "| check | value |", "|---|---|"]
     out += [f"| {label} | {c.get(k, 0):,} |" for k, label in SIDE_ROWS]
-    out += ["", "Raw layer, every response read (no outcomes)\n", "| count | value |", "|---|---|"]
+    out += ["", "Raw layer, every response read (no outcomes, no per-period "
+            "counts)\n", "| count | value |", "|---|---|"]
     out += [f"| {k} | {v:,} |" for k, v in sorted(a.items())]
     return "\n".join(out)
 

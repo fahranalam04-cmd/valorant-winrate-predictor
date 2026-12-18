@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from valwr.inmatch.features import round_start_frame
+from valwr.inmatch.features import RoundFrame
 
 REG_TARGET = 13
 OT_FLOOR = 12
@@ -72,7 +72,24 @@ def perspective_is_blue(match_ids) -> np.ndarray:
     return np.array([zlib.crc32(str(m).encode()) & 1 == 0 for m in match_ids])
 
 
-def score_states(rounds: pd.DataFrame, index: pd.DataFrame) -> pd.DataFrame:
+def _frame(frame, inputs, labels):
+    """The `RoundFrame` a baseline reads, checked: built by
+    valwr.inmatch.features (never a caller's DataFrame), holding the inputs
+    and labels this baseline needs."""
+    if not isinstance(frame, RoundFrame):
+        raise TypeError("baselines take a valwr.inmatch.features.RoundFrame "
+                        "(features.load or features.from_matches), not "
+                        f"{type(frame).__name__}: callers pass feature names, "
+                        "not frames")
+    missing = [c for c in inputs if c not in frame.X.columns] + \
+        [c for c in labels if c not in frame.labels.columns]
+    if missing:
+        raise ValueError(f"the frame lacks {missing}; build it with "
+                         f"features {list(inputs)} and labels {list(labels)}")
+    return frame.keys, frame.X, frame.labels
+
+
+def score_states(frame: RoundFrame, index: pd.DataFrame) -> pd.DataFrame:
     """One row per valid pre-round state, from a fixed per-match perspective.
 
     `y` is whether the perspective team won the match. Inputs are the score
@@ -80,9 +97,10 @@ def score_states(rounds: pd.DataFrame, index: pd.DataFrame) -> pd.DataFrame:
     match must be in `index`: a missing winner raises rather than becoming
     a silent loss.
     """
-    keep = rounds["post_state_valid"].to_numpy(bool)
-    r = round_start_frame(rounds, SCORE_STATE_INPUTS)[keep]
-    mid = pd.Categorical(_obj(r["match_id"]))
+    keys, X, lab = _frame(frame, SCORE_STATE_INPUTS, ("post_state_valid",))
+    keep = lab["post_state_valid"].to_numpy(bool)
+    r, k = X[keep], keys[keep]
+    mid = pd.Categorical(_obj(k["match_id"]))
     cats = mid.categories
     win_of = dict(zip(_obj(index["match_id"]), _obj(index["winner"])))
     cat_winner = np.array([win_of.get(c) for c in cats], dtype=object)
@@ -97,17 +115,17 @@ def score_states(rounds: pd.DataFrame, index: pd.DataFrame) -> pd.DataFrame:
     sr = r["score_red_before"].to_numpy(np.int64)
     blue_att = _obj(r["attacker"]) == "Blue"
     out = pd.DataFrame({
-        "match_id": r["match_id"].to_numpy(),
-        "started_at": r["started_at"].to_numpy(),
+        "match_id": k["match_id"].to_numpy(),
+        "started_at": k["started_at"].to_numpy(),
         "map": pd.Categorical(_obj(r["map"])),
-        "round_no": r["round_no"].to_numpy(),
+        "round_no": k["round_no"].to_numpy(),
         "own": np.where(blue, sb, sr),
         "opp": np.where(blue, sr, sb),
         "attacking": np.where(blue, blue_att, ~blue_att),
         "y": np.where(blue, w == "Blue", w == "Red").astype(np.int8),
     })
-    if "split" in rounds:
-        out["split"] = rounds["split"].to_numpy()[keep]
+    if "split" in keys:
+        out["split"] = k["split"].to_numpy()
     return out
 
 
@@ -118,15 +136,16 @@ ROUND_INPUTS = (*SCORE_STATE_INPUTS, "blue_loadout", "red_loadout", "blue_remain
 LABEL_COLS = ("post_winner", "post_played", "post_state_valid")
 
 
-def round_rows(rounds: pd.DataFrame) -> pd.DataFrame:
+def round_rows(frame: RoundFrame) -> pd.DataFrame:
     """Played rounds from the attackers' side, with round-start economy.
 
     Inputs come from the round-start allow-list only; `post_winner` is the
     label and `post_played` defines which rows exist.
     """
-    keep = (rounds["post_played"] & rounds["post_winner"].notna()).to_numpy(bool)
-    r = round_start_frame(rounds, ROUND_INPUTS)[keep]
-    winner = _obj(rounds["post_winner"])[keep]        # the label
+    keys, X, lab = _frame(frame, ROUND_INPUTS, ("post_played", "post_winner"))
+    keep = (lab["post_played"].astype(bool) & lab["post_winner"].notna()).to_numpy(bool)
+    r, k = X[keep], keys[keep]
+    winner = _obj(lab["post_winner"])[keep]        # the label
     att_blue = _obj(r["attacker"]) == "Blue"
 
     def side(col, attacking):
@@ -137,10 +156,10 @@ def round_rows(rounds: pd.DataFrame) -> pd.DataFrame:
     sb = r["score_blue_before"].to_numpy(np.int64)
     sr = r["score_red_before"].to_numpy(np.int64)
     out = pd.DataFrame({
-        "match_id": r["match_id"].to_numpy(),
-        "started_at": r["started_at"].to_numpy(),
+        "match_id": k["match_id"].to_numpy(),
+        "started_at": k["started_at"].to_numpy(),
         "map": pd.Categorical(_obj(r["map"])),
-        "round_no": r["round_no"].to_numpy(),
+        "round_no": k["round_no"].to_numpy(),
         "att_score": np.where(att_blue, sb, sr),
         "def_score": np.where(att_blue, sr, sb),
         "att_loadout": side("loadout", True), "def_loadout": side("loadout", False),
@@ -149,8 +168,8 @@ def round_rows(rounds: pd.DataFrame) -> pd.DataFrame:
         "econ_n": (r["blue_econ_n"] + r["red_econ_n"]).to_numpy(),
         "y": (winner == _obj(r["attacker"])).astype(np.int8),
     })
-    if "split" in rounds:
-        out["split"] = rounds["split"].to_numpy()[keep]
+    if "split" in keys:
+        out["split"] = k["split"].to_numpy()
     return out
 
 

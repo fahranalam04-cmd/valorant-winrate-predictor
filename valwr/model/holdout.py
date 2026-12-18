@@ -6,6 +6,16 @@ A figure that has been looked at often enough stops being an estimate of how
 the model does on new matches. These windows are the remedy: data that is
 never used for anything except a final, recorded score.
 
+**Threat model.** These guards stop ACCIDENT and CARELESSNESS -- a developer
+or an agent writing an ordinary query, loader or tool that would otherwise
+touch holdout rows. They are not a sandbox against someone determined to
+leak holdout data who can run code on the connection. Known limits of that
+kind are tested as limits (test/test_holdout.py, ledger H18): for example a
+caller's WHERE clause is merged into the child views and can be evaluated
+before the development filter, so a query built to raise an error on a
+holdout value learns that value one bit at a time. Closing it would mean
+un-flattening the views, which costs index use on tables of millions of rows.
+
 Two of them, fixed in advance and never moved:
 
 **The confirmation window**, matches started in [HOLDOUT_START, HOLDOUT_END)
@@ -173,7 +183,9 @@ def validate_epoch(proposed: dict, ledger_path: Path = None,
     when the old prospective set is folded in whole). Required: boundaries in
     order, a validation window of at least MIN_VALIDATION_DAYS, development
     moving forward, and -- before anything is folded into development -- the
-    closed prospective window scored through tools/score_holdout.py. That
+    closed prospective window scored through tools/score_holdout.py, and the
+    new windows placed after it: prospective_start and holdout_end at or after
+    the old PROSPECTIVE_END. That
     means PROSPECTIVE_END is set, and some ledger result line of THIS epoch
     for the prospective set has status "scored", at least MIN_PROSPECTIVE
     matches actually scored (after --min-coverage, not merely eligible), a
@@ -202,6 +214,18 @@ def validate_epoch(proposed: dict, ledger_path: Path = None,
     if PROSPECTIVE_END is None:
         out.append("the prospective window has no end: set PROSPECTIVE_END, then "
                    "score the closed window, before rolling")
+    else:
+        # The new headline window must be data no look has scored, and the
+        # scored remainder of the old window (development_end to its end)
+        # must fall inside the new confirmation window -- never "unused",
+        # never prospective.
+        if seq[4] < PROSPECTIVE_END:
+            out.append(f"prospective_start {seq[4]} lies inside the already-scored "
+                       f"prospective window (it ends at {PROSPECTIVE_END})")
+        if seq[3] < PROSPECTIVE_END:
+            out.append(f"holdout_end {seq[3]} leaves scored prospective data after "
+                       f"it (the old window ends at {PROSPECTIVE_END}); the new "
+                       f"confirmation window must reach that end")
     if shipped_model is None:
         from valwr import config
         shipped_model = config.load(require_key=False).models_path / "model.joblib"
@@ -352,12 +376,20 @@ class GuardedConnection(sqlite3.Connection):
     set_authorizer = _unavailable("set_authorizer")
     enable_load_extension = _unavailable("enable_load_extension")
     load_extension = _unavailable("load_extension")
+    # A user function is called with the values SQLite evaluates -- including
+    # holdout rows' values, before the views' development filter applies.
+    create_function = _unavailable("create_function")
+    create_aggregate = _unavailable("create_aggregate")
+    create_window_function = _unavailable("create_window_function")
+    create_collation = _unavailable("create_collation")
 
 
 # Names test/test_holdout.py forbids outside this module as attributes of
 # sqlite3.Connection, the one way around GuardedConnection's refusals.
 BELOW_AUTHORIZER = ("backup", "iterdump", "serialize", "deserialize", "blobopen",
-                    "set_authorizer", "enable_load_extension", "load_extension")
+                    "set_authorizer", "enable_load_extension", "load_extension",
+                    "create_function", "create_aggregate", "create_window_function",
+                    "create_collation")
 
 
 def guard(conn: GuardedConnection) -> GuardedConnection:
@@ -532,16 +564,56 @@ def _append(entry: dict, path: Path) -> None:
         f.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
+class _LedgerLock:
+    """An exclusive lock file beside the ledger, so two scorers started at
+    once cannot both count n looks and both write look #n. A lock older than
+    STALE seconds is a crashed writer's and is taken over."""
+    STALE = 600
+
+    def __init__(self, path: Path):
+        self.lock = Path(str(path) + ".lock")
+
+    def __enter__(self):
+        import os
+        import time
+        Path(self.lock).parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                os.close(os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.lock.stat().st_mtime > self.STALE:
+                        self.lock.unlink()
+                        continue
+                except FileNotFoundError:
+                    continue
+                time.sleep(0.02)
+
+    def __exit__(self, *exc):
+        self.lock.unlink(missing_ok=True)
+
+
 def append_look(entry: dict, path: Path = LEDGER) -> dict:
-    n = sum(e.get("kind") in LOOK_KINDS for e in read_ledger(path))
-    entry = {"look": n, "kind": "look", "epoch": EPOCH, **entry}
-    _append(entry, path)
+    """Number and append a look, under the ledger lock. Refuses to write if
+    the looks already there are not numbered 0, 1, 2, ... -- a gap or a
+    repeat means a line was removed or two writers raced."""
+    import uuid
+    with _LedgerLock(path):
+        looks = [e.get("look") for e in read_ledger(path) if e.get("kind") in LOOK_KINDS]
+        if looks != list(range(len(looks))):
+            raise HoldoutViolation(f"{path} numbers its looks {looks[:10]}...; "
+                                   f"expected 0..{len(looks) - 1} -- refusing to add one")
+        entry = {"look": len(looks), "kind": "look", "epoch": EPOCH,
+                 "look_id": uuid.uuid4().hex, **entry}
+        _append(entry, path)
     return entry
 
 
 def append_result(look: int, entry: dict, path: Path = LEDGER) -> dict:
     entry = {"look": look, "kind": "result", "epoch": EPOCH, **entry}
-    _append(entry, path)
+    with _LedgerLock(path):
+        _append(entry, path)
     return entry
 
 

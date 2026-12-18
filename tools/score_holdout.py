@@ -25,19 +25,22 @@ valwr/model/holdout.py; test/test_holdout.py enforces it). Three sets:
 
 Ledger protocol, append-only, reports/holdout_ledger.jsonl:
 
-  1. a "look" line -- set, window, size, first and last eligible start time,
-     sha256 of the sorted match ids, model sha256, git commit -- written after
-     selecting the set's match ids (which reads no outcome) and BEFORE any
-     outcome is read;
-  2. a "result" line with the number actually scored, their first and last
-     start time, and log loss, AUC, accuracy and ECE, each with a standard
+  1. a "look" line -- set, window, the candidate ids' count, hash and first
+     and last start time, model sha256, git commit -- written BEFORE any
+     outcome is read. Candidates are chosen without reading a winner: the
+     frozen list for confirmation; start time, mode, flag and roster
+     otherwise (pre_look_sql);
+  2. a "result" line with the eligible ids (count and hash -- eligibility
+     needs a recorded winner, so it is decided after the look), the
+     confirmation drop reasons, the number actually scored, their first and
+     last start time, and log loss, AUC, accuracy and ECE, each with a standard
      error from a bootstrap over calendar days -- or with the error, or "no
      scorable matches", if the look went no further. holdout.validate_epoch
      reads these to decide whether an epoch may roll.
 
 So a look that crashes is still counted. `--ledger` and `--database` exist for
 tests: a non-default ledger is refused for the configured database, and for
-any database holding REAL_DATA_MIN or more eligible matches in total, whatever
+any database holding REAL_DATA_MIN or more candidate matches in total, whatever
 set is asked for -- so a copy of the real data cannot be scored off the record.
 """
 
@@ -80,8 +83,46 @@ def _members(name: str) -> tuple[str, list]:
     return holdout.set_clause(name)
 
 
+WINNER_TERM = "m.winner IN ('Blue','Red') AND "
+
+
+def pre_look_sql() -> str:
+    """split.TARGET_SQL without its winner term: the part of eligibility that
+    reads no outcome (mode, data-quality flag, 5v5 roster). Everything read
+    before the look line goes through this; the winner is read only after."""
+    sql = split.TARGET_SQL
+    if WINNER_TERM not in sql:
+        raise AssertionError("split.TARGET_SQL no longer starts with the winner "
+                             "term; update pre_look_sql")
+    out = sql.replace(WINNER_TERM, "", 1)
+    if "winner" in out:
+        raise AssertionError("pre_look_sql still reads the winner")
+    return out
+
+
+def candidate_ids(conn, name: str) -> list[str]:
+    """The ids a look covers, chosen BEFORE the look line, oldest first.
+
+    Reads no outcome, and no winner: the frozen list itself for the
+    confirmation set; start time, mode, flag and roster for the prospective
+    set; made_at and mode for the live set."""
+    if name == "confirmation":
+        return [r[0] for r in conn.execute(
+            "SELECT f.match_id FROM temp.frozen f LEFT JOIN matches m "
+            "ON m.match_id = f.match_id ORDER BY m.started_at, f.match_id")]
+    if name == "live":
+        return [r[0] for r in conn.execute(
+            "SELECT match_id FROM live_predictions WHERE made_at >= ? "
+            "AND standard_mode = 1 ORDER BY made_at", (holdout.DEVELOPMENT_END,))]
+    where, params = _members(name)
+    return [r[0] for r in conn.execute(
+        f"SELECT m.match_id FROM matches m WHERE {pre_look_sql()} AND {where} "
+        "ORDER BY m.started_at", params)]
+
+
 def set_ids(conn, name: str) -> list[str]:
-    """Eligible match ids in a set, oldest first. Reads no outcome."""
+    """Eligible match ids in a set, oldest first. Reads whether each match
+    has a winner, so it runs only AFTER the look line is written."""
     if name == "live":
         return [r[0] for r in conn.execute(
             "SELECT match_id FROM live_predictions WHERE made_at >= ? "
@@ -134,17 +175,21 @@ def dropped(conn, eligible) -> dict[str, int]:
 
 
 def started_range(conn, name: str) -> tuple[int | None, int | None]:
-    """First and last start time among a set's eligible matches. Reads no
-    outcome: recorded on the look line, before anything is scored."""
+    """First and last start time among a set's candidates (candidate_ids).
+    Reads no outcome: recorded on the look line, before anything is scored."""
     if name == "live":
         return tuple(conn.execute(
             "SELECT MIN(made_at), MAX(made_at) FROM live_predictions "
-            "WHERE made_at >= ? AND settled_at IS NOT NULL AND standard_mode = 1",
+            "WHERE made_at >= ? AND standard_mode = 1",
             (holdout.DEVELOPMENT_END,)).fetchone())
+    if name == "confirmation":
+        return tuple(conn.execute(
+            "SELECT MIN(m.started_at), MAX(m.started_at) FROM matches m "
+            "WHERE m.match_id IN (SELECT match_id FROM temp.frozen)").fetchone())
     where, params = _members(name)
     return tuple(conn.execute(
         f"SELECT MIN(m.started_at), MAX(m.started_at) FROM matches m "
-        f"WHERE {split.TARGET_SQL} AND {where}", params).fetchone())
+        f"WHERE {pre_look_sql()} AND {where}", params).fetchone())
 
 
 def set_matches(conn, name: str) -> list:
@@ -227,7 +272,11 @@ def score_live(conn, draws) -> dict:
 
 
 def refuse(msg: str) -> int:
-    print(f"refused: {msg}. Nothing was read or recorded.")
+    # Accurate about what a refusal read: before the look line the scorer
+    # touches start times, modes, flags, rosters and the frozen id list --
+    # never a winner, a score or a prediction's outcome.
+    print(f"refused: {msg}. No outcome or winner was read, and nothing was "
+          f"recorded.")
     return 1
 
 
@@ -276,36 +325,32 @@ def main(argv=None) -> int:
     conn = sqlite3.connect(schema.uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
     lost: dict[str, int] = {}
+    n_stored = None
     if args.set == "confirmation":
         try:
             n_stored = load_frozen(conn)
         except (OSError, holdout.HoldoutViolation) as e:
             return refuse(f"the frozen confirmation list is unusable: {e}")
-    ids = set_ids(conn, args.set)
-    if args.set == "confirmation":
-        lost = dropped(conn, ids)
-        if n_stored - len(ids) != sum(lost.values()):
-            raise AssertionError(f"{n_stored:,} frozen, {len(ids):,} eligible, but "
-                                 f"the drop reasons count {sum(lost.values()):,}")
-    digest = holdout.ids_digest(ids)
+    # Before the look line: no winner is read (pre_look_sql, candidate_ids).
+    cands = candidate_ids(conn, args.set)
     total = conn.execute(
-        f"SELECT COUNT(*) FROM matches m WHERE {split.TARGET_SQL}").fetchone()[0]
+        f"SELECT COUNT(*) FROM matches m WHERE {pre_look_sql()}").fetchone()[0]
     if not real_ledger and total >= REAL_DATA_MIN:
-        return refuse(f"this database holds {total:,} eligible matches -- a "
+        return refuse(f"this database holds {total:,} candidate matches -- a "
                       f"look at real data is recorded in {holdout.LEDGER}")
-    if args.set == "prospective" and len(ids) < holdout.MIN_PROSPECTIVE:
-        return refuse(f"the prospective set holds {len(ids):,} eligible "
+    if args.set == "prospective" and len(cands) < holdout.MIN_PROSPECTIVE:
+        return refuse(f"the prospective set holds {len(cands):,} candidate "
                       f"matches; it is scored once it reaches "
                       f"{holdout.MIN_PROSPECTIVE:,}")
 
     commit, dirty = git_commit()
     look = holdout.append_look({
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "set": args.set, "n_eligible": len(ids), "ids_sha256": digest,
+        "set": args.set, "n_candidates": len(cands),
+        "candidates_sha256": holdout.ids_digest(cands),
         "window": list(holdout.window(args.set)) if args.set != "live" else None,
-        "eligible_started_range": list(started_range(conn, args.set)),
-        **({"n_frozen": n_stored, "dropped": lost}
-           if args.set == "confirmation" else {}),
+        "candidate_started_range": list(started_range(conn, args.set)),
+        **({"n_frozen": n_stored} if args.set == "confirmation" else {}),
         "git_commit": commit, "git_dirty": dirty,
         "model": bundle.get("best") if bundle else None,
         "model_sha256": sha256(bundle_path) if bundle_path else None,
@@ -313,7 +358,18 @@ def main(argv=None) -> int:
         "note": args.note,
     }, ledger)["look"]
 
+    # After the look line: eligibility (which reads whether a winner was
+    # recorded), the drop reasons, then the score.
+    ids, digest = [], None
     try:
+        ids = set_ids(conn, args.set)
+        digest = holdout.ids_digest(ids)
+        if args.set == "confirmation":
+            lost = dropped(conn, ids)
+            if n_stored - len(ids) != sum(lost.values()):
+                raise AssertionError(f"{n_stored:,} frozen, {len(ids):,} eligible, "
+                                     f"but the drop reasons count "
+                                     f"{sum(lost.values()):,}")
         result = (score_live(conn, args.draws) if args.set == "live" else
                   score_model(conn, args.set, bundle, args.min_coverage, args.draws))
     except Exception as e:
@@ -324,7 +380,10 @@ def main(argv=None) -> int:
     finally:
         conn.close()
     holdout.append_result(look, {"set": args.set, "n_eligible": len(ids),
-                                 "ids_sha256": digest, **result}, ledger)
+                                 "ids_sha256": digest,
+                                 **({"n_frozen": n_stored, "dropped": lost}
+                                    if args.set == "confirmation" else {}),
+                                 **result}, ledger)
 
     print(f"look #{look} at the {args.set} set ({len(ids):,} eligible), "
           f"recorded in {ledger}")

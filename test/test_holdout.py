@@ -225,24 +225,139 @@ def test_the_development_connection_has_no_way_below_its_authorizer(populated):
     assert conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0] == len(DEV)
 
 
-def test_nothing_calls_the_base_class_around_the_guarded_connection():
-    """sqlite3.Connection.backup(conn, ...) or sqlite3.Cursor(conn) would step
-    around GuardedConnection's refusals; only holdout.py may name them."""
+# Modules that may open SQLite themselves or reach the sqlite3 base classes,
+# and why that is not a development read. Everything else in valwr/ and
+# tools/ opens the database through holdout.open_development (or
+# open_serving / schema.connect, checked by the entry-point tests below).
+RAW_SQLITE_ALLOWED = {
+    "valwr/model/holdout.py": "defines the guarded and serving connections",
+    "valwr/store/": "the storage layer: schema, ingestion, backups",
+    "valwr/collect/": "the crawler: writes, scores nothing",
+    "valwr/live/": "serving (see SERVING_MODULES)",
+    "valwr/dash/": "serving (see SERVING_MODULES)",
+    "valwr/sandbox/world.py": "an in-memory database, not the real one",
+    "valwr/inmatch/extract.py": "in-match extraction: reads every match and "
+                                "writes development and sealed outputs apart",
+    "tools/audit.py": "documented population counts, read-only",
+    "tools/rebuild.py": "orchestrates the guarded tools; reads counts only",
+    "tools/score_holdout.py": "the holdout reader; every look is ledgered first",
+}
+SQLITE_NAMES = ("connect", "Connection", "Cursor")
+
+
+def _raw_sqlite_allowed(rel: str) -> bool:
+    return any(rel == k or (k.endswith("/") and rel.startswith(k))
+               for k in RAW_SQLITE_ALLOWED)
+
+
+def sqlite_bypasses(source: str) -> list[str]:
+    """Every way one module steps around open_development at the sqlite3
+    level: its own sqlite3.connect, a sqlite3.Connection method called on a
+    connection (sqlite3.Connection.execute(conn, ...), .backup, getattr on
+    the class), a Cursor built by hand, or super(...) on a connection. An
+    annotation such as `conn: sqlite3.Connection` is not a use."""
+    tree = ast.parse(source)
+    mods, out = set(), []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            mods |= {a.asname or a.name for a in n.names if a.name == "sqlite3"}
+        elif isinstance(n, ast.ImportFrom) and n.module == "sqlite3":
+            for a in n.names:
+                if a.name in SQLITE_NAMES or a.name == "*":
+                    out.append(f"{n.lineno} from sqlite3 import {a.name}")
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) \
+                and n.value.id in mods:
+            if n.attr in ("connect", "Cursor"):
+                out.append(f"{n.lineno} sqlite3.{n.attr}")
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute) \
+                and n.value.attr == "Connection" and isinstance(n.value.value, ast.Name) \
+                and n.value.value.id in mods:
+            out.append(f"{n.lineno} sqlite3.Connection.{n.attr}")
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+            if n.func.id == "super" and n.args:
+                out.append(f"{n.lineno} super(...) with arguments")
+            if n.func.id in ("getattr", "vars") and n.args and isinstance(
+                    n.args[0], ast.Attribute) and n.args[0].attr in ("Connection", "Cursor") \
+                    and isinstance(n.args[0].value, ast.Name) and n.args[0].value.id in mods:
+                out.append(f"{n.lineno} {n.func.id}(sqlite3.{n.args[0].attr}, ...)")
+    return out
+
+
+def test_nothing_steps_around_the_guarded_connection_at_the_sqlite3_level():
+    """Outside RAW_SQLITE_ALLOWED, no module opens SQLite itself or calls the
+    sqlite3 base classes on a connection -- the ways around every refusal
+    GuardedConnection makes (CTEs, backup, user functions)."""
     offenders = []
-    for path in sorted([*(ROOT / "valwr").rglob("*.py"), *(ROOT / "tools").glob("*.py")]):
-        rel = path.relative_to(ROOT).as_posix()
-        if rel == "valwr/model/holdout.py":
+    for rel, path in _code_files():
+        if _raw_sqlite_allowed(rel):
             continue
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if (isinstance(node, ast.Attribute) and node.attr in holdout.BELOW_AUTHORIZER
-                    and isinstance(node.value, (ast.Attribute, ast.Name))
-                    and getattr(node.value, "attr", getattr(node.value, "id", None))
-                    == "Connection"):
-                offenders.append(f"{rel}:{node.lineno} Connection.{node.attr}")
-            if (isinstance(node, ast.Attribute) and node.attr == "Cursor"
-                    and isinstance(node.value, ast.Name) and node.value.id == "sqlite3"):
-                offenders.append(f"{rel}:{node.lineno} sqlite3.Cursor")
+        offenders += [f"{rel}:{x}" for x in sqlite_bypasses(path.read_text(encoding="utf-8"))]
     assert not offenders, offenders
+    assert not [g for g in GUARDED if _raw_sqlite_allowed(g)], (
+        "a guarded entry point may not be on the raw-sqlite allow-list")
+
+
+@pytest.mark.parametrize("snippet", [
+    "import sqlite3\nconn = sqlite3.connect(schema.uri(db), uri=True)",
+    "import sqlite3 as s\ns.connect('x.db')",
+    "from sqlite3 import connect\nconnect('x.db')",
+    "import sqlite3\nsqlite3.Connection.execute(conn, 'SELECT 1')",
+    "import sqlite3\nsqlite3.Connection.cursor(conn)",
+    "import sqlite3\nsqlite3.Connection.backup(conn, other)",
+    "import sqlite3\ngetattr(sqlite3.Connection, 'execute')(conn, 'SELECT 1')",
+    "super(GuardedConnection, conn).execute('SELECT 1')",
+    "from sqlite3 import Cursor\nCursor(conn)",
+    "import sqlite3\nsqlite3.Cursor(conn)",
+    "from sqlite3 import Connection\nConnection.execute(conn, 'SELECT 1')",
+])
+def test_the_sqlite3_bypass_check_catches_a_planted_offender(snippet):
+    assert sqlite_bypasses(snippet), snippet
+
+
+def test_the_sqlite3_bypass_check_leaves_ordinary_code_alone():
+    ok = ("import sqlite3\n"
+          "def f(conn: sqlite3.Connection) -> sqlite3.Row:\n"
+          "    return conn.execute('SELECT 1').fetchone()\n"
+          "class A(B):\n    def __init__(self):\n        super().__init__()\n"
+          "try:\n    pass\nexcept sqlite3.DatabaseError:\n    pass\n")
+    assert sqlite_bypasses(ok) == []
+
+
+def test_user_functions_cannot_see_holdout_values(populated):
+    """A registered function is called with the values SQLite evaluates, which
+    in a child view include holdout rows (see the known limit below)."""
+    conn = holdout.open_development(populated)
+    for name in ("create_function", "create_aggregate", "create_window_function",
+                 "create_collation"):
+        with pytest.raises(sqlite3.NotSupportedError):
+            getattr(conn, name)("f", 1, lambda *a: None)
+
+
+def test_known_limit_an_error_oracle_reads_one_bit_through_a_child_view(populated):
+    """KNOWN LIMIT (ledger H18, partial), demonstrated so a fix flips it.
+
+    SQLite merges the caller's WHERE into a child view and may evaluate it
+    before the view's parent-EXISTS filter, so a term built to raise on a
+    holdout value (json('x') on a malformed string) errors or not depending
+    on that value. The threat model (holdout.py, docs/MODELING.md) is accident
+    and carelessness, not a determined adversary; un-flattening the views to
+    close this would cost index use on millions of rows. If this test starts
+    failing, the limit was closed: make H18 guarded and invert the test."""
+    conn = holdout.open_development(populated)
+
+    def probe(won):
+        try:
+            conn.execute(
+                "SELECT count(*) FROM match_players WHERE CASE WHEN "
+                f"match_id = 'HOLD-c0' AND team = 'Red' AND won = {won} "
+                "THEN json('x') ELSE 0 END").fetchall()
+            return "quiet"
+        except sqlite3.DatabaseError:
+            return "error"
+
+    # HOLD-c0 went to Red: the oracle answers, though no row is returned.
+    assert (probe(1), probe(0)) == ("error", "quiet")
 
 
 @pytest.mark.parametrize("sql", [
@@ -676,8 +791,12 @@ def test_scoring_the_confirmation_set_ledgers_the_look_before_the_result(populat
     look, result = lines
     assert look["kind"] == "look" and result["kind"] == "result"
     assert look["look"] == result["look"] == 0
-    assert look["n_eligible"] == len(CONFIRM), "only frozen window matches count"
-    assert look["ids_sha256"] == holdout.ids_digest(f"HOLD-c{k}" for k in range(len(CONFIRM)))
+    frozen = holdout.ids_digest(f"HOLD-c{k}" for k in range(len(CONFIRM)))
+    # Before the look: the frozen list only. After it: eligibility.
+    assert look["n_candidates"] == look["n_frozen"] == len(CONFIRM)
+    assert look["candidates_sha256"] == frozen and "n_eligible" not in look
+    assert result["n_eligible"] == len(CONFIRM), "only frozen window matches count"
+    assert result["ids_sha256"] == frozen
     for k in ("timestamp", "git_commit", "model_sha256"):
         assert k in look
     assert result["n"] == len(CONFIRM)
@@ -691,7 +810,7 @@ def test_only_the_frozen_ids_are_scored(populated, tmp_path):
     _ingest(populated, "late", _iso(holdout.HOLDOUT_START + 7200),
             seen=holdout.FREEZE_SEEN_AT - 1)
     rc, lines, _ = _score(populated, tmp_path)
-    assert rc == 0 and lines[0]["n_eligible"] == len(FROZEN)
+    assert rc == 0 and lines[1]["n_eligible"] == len(FROZEN)
 
 
 def test_a_frozen_match_that_stops_being_eligible_is_dropped_and_counted(
@@ -703,9 +822,9 @@ def test_a_frozen_match_that_stops_being_eligible_is_dropped_and_counted(
     w.close()
     rc, lines, _ = _score(populated, tmp_path)
     assert rc == 0, "the window stays scorable"
-    assert lines[0]["n_frozen"] == len(FROZEN)
-    assert lines[0]["n_eligible"] == len(FROZEN) - 2
-    assert lines[0]["dropped"] == {"flagged roster_4": 1, "roster no longer 5v5": 1}
+    assert lines[0]["n_frozen"] == lines[1]["n_frozen"] == len(FROZEN)
+    assert lines[1]["n_eligible"] == len(FROZEN) - 2
+    assert lines[1]["dropped"] == {"flagged roster_4": 1, "roster no longer 5v5": 1}
 
 
 def test_every_dropped_frozen_id_gets_exactly_one_reason(populated, tmp_path, monkeypatch):
@@ -720,11 +839,72 @@ def test_every_dropped_frozen_id_gets_exactly_one_reason(populated, tmp_path, mo
     w.close()
     monkeypatch.setattr(split, "TARGET_SQL", split.TARGET_SQL + " AND m.map != 'Nowhere'")
     rc, lines, scorer = _score(populated, tmp_path)
-    look = lines[0]
-    assert look["n_frozen"] - look["n_eligible"] == sum(look["dropped"].values()) == 2
-    assert look["dropped"] == {"flagged roster_4": 1, scorer.OTHER: 1}
-    assert look["eligible_started_range"][0] is not None
-    assert lines[1]["scored_started_max"] <= look["eligible_started_range"][1]
+    look, result = lines
+    assert result["n_frozen"] - result["n_eligible"] == sum(result["dropped"].values()) == 2
+    assert result["dropped"] == {"flagged roster_4": 1, scorer.OTHER: 1}
+    assert look["candidate_started_range"][0] is not None
+    assert result["scored_started_max"] <= look["candidate_started_range"][1]
+
+
+def test_nothing_before_the_look_line_reads_a_winner(populated, tmp_path, monkeypatch):
+    """No outcome column is readable until the look line is on disk: an
+    authorizer on the scorer's own connection denies the winner, the round
+    counts, a player's won flag and every settled field of a live prediction,
+    and lifts only once a look has been appended. A scorer that read
+    eligibility (which needs a recorded winner) first would crash here, before
+    writing anything -- and a refusal, which never reaches the look, must
+    come back cleanly under the same deny, as its message says."""
+    scorer = _load("score_holdout", ROOT / "tools" / "score_holdout.py")
+    state = {"looked": False}
+    real_connect, real_append = sqlite3.connect, holdout.append_look
+    OUTCOME = {"winner", "rounds_blue", "rounds_red", "won", "own_won", "correct",
+               "brier", "top_pick_hit", "settled_at"}
+
+    def connect(*a, **k):
+        conn = real_connect(*a, **k)
+        if isinstance(conn, holdout.GuardedConnection):
+            return conn                      # not the scorer's own connection
+        conn.set_authorizer(lambda act, t, col, db, src: sqlite3.SQLITE_DENY
+                            if act == sqlite3.SQLITE_READ and col in OUTCOME
+                            and not state["looked"] else sqlite3.SQLITE_OK)
+        return conn
+
+    def append_look(*a, **k):
+        state["looked"] = True
+        return real_append(*a, **k)
+
+    bundle = _bundle(populated, tmp_path / "model.joblib")
+    monkeypatch.setattr(scorer.sqlite3, "connect", connect)
+    monkeypatch.setattr(holdout, "append_look", append_look)
+    for set_ in ("confirmation", "live"):
+        state["looked"] = False
+        ledger = tmp_path / f"{set_}.jsonl"
+        assert scorer.main(["--set", set_, "--bundle", str(bundle), "--database",
+                            str(populated), "--ledger", str(ledger),
+                            "--min-coverage", "0", "--draws", "20"]) == 0
+        assert [e["kind"] for e in holdout.read_ledger(ledger)] == ["look", "result"]
+    state["looked"] = False
+    ledger = tmp_path / "prospective.jsonl"
+    assert scorer.main(["--set", "prospective", "--bundle", str(bundle), "--database",
+                        str(populated), "--ledger", str(ledger)]) != 0
+    assert not state["looked"] and not ledger.exists()
+
+
+def test_concurrent_looks_get_distinct_consecutive_numbers(tmp_path):
+    import threading
+    ledger = tmp_path / "ledger.jsonl"
+    threads = [threading.Thread(target=holdout.append_look, args=({"set": "x"}, ledger))
+               for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    looks = [e["look"] for e in holdout.read_ledger(ledger)]
+    assert sorted(looks) == list(range(16))
+    assert not (tmp_path / "ledger.jsonl.lock").exists()
+    holdout._append({"kind": "look", "look": 99}, ledger)        # a gap
+    with pytest.raises(holdout.HoldoutViolation, match="numbers its looks"):
+        holdout.append_look({"set": "x"}, ledger)
 
 
 def test_a_tampered_frozen_list_is_refused(populated, tmp_path):
@@ -850,6 +1030,21 @@ def test_an_epoch_roll_needs_the_prospective_window_closed_first(rollable, monke
     assert any("has no end" in p for p in holdout.validate_epoch(_epoch(), ledger, shipped))
 
 
+@pytest.mark.parametrize("over, why", [
+    ({"prospective_start": CLOSED - 1, "holdout_end": CLOSED - 1},
+     "inside the already-scored prospective window"),
+    ({"holdout_end": CLOSED - 86400}, "must reach that end"),
+])
+def test_an_epoch_roll_may_not_reuse_the_scored_prospective_window(rollable, over, why):
+    """The next headline window starts at or after the old one's end, and the
+    scored remainder becomes confirmation data, never prospective."""
+    ledger, shipped, write = rollable
+    write()
+    assert holdout.validate_epoch(_epoch(), ledger, shipped) == []
+    problems = holdout.validate_epoch(_epoch(**over), ledger, shipped)
+    assert any(why in p for p in problems), problems
+
+
 def test_an_epoch_roll_may_not_release_unscored_data(rollable):
     ledger, shipped, write = rollable
     write(scored_started_max=holdout.PROSPECTIVE_START + 10 * 86400)
@@ -945,7 +1140,8 @@ def test_real_data_cannot_be_scored_off_the_record_through_the_live_set(
 def test_the_dashboards_live_predictions_are_scored_only_as_a_ledgered_look(populated, tmp_path):
     rc, lines, _ = _score(populated, tmp_path, set_="live")
     assert [e["kind"] for e in lines] == ["look", "result"]
-    assert lines[0]["n_eligible"] == 1 and lines[1]["n"] == 1
+    assert lines[0]["n_candidates"] == 1 and lines[1]["n_eligible"] == 1
+    assert lines[1]["n"] == 1
 
 
 def test_the_ledger_records_the_contamination_as_look_zero():

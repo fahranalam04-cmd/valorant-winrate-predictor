@@ -6,10 +6,15 @@ import numpy as np
 import pandas as pd
 
 from valwr.inmatch import baselines as bl
-from valwr.inmatch import extract
+from valwr.inmatch import extract, features
 from valwr.inmatch.synthetic import build_match, swap_teams
 
 DAY = 86_400
+
+
+def _frame(matches):
+    """What the baselines read, built by valwr.inmatch.features by name."""
+    return features.from_matches(matches, bl.ROUND_INPUTS, labels=bl.LABEL_COLS)
 
 
 def _random_states(n=4000, seed=1):
@@ -40,8 +45,7 @@ def test_swapping_team_labels_in_the_raw_match_gives_exactly_one_minus_p():
     m = build_match(winners=["Blue", "Red"] * 12 + ["Blue", "Blue"])
 
     def blue_view(match):
-        _, rows, _, _ = extract.extract_match(match)
-        r = pd.DataFrame(rows)
+        r = features.from_matches([match], bl.SCORE_STATE_INPUTS).X
         return t.predict(r["score_blue_before"].to_numpy(), r["score_red_before"].to_numpy(),
                          (r["attacker"] == "Blue").to_numpy(), r["map"].to_numpy())
 
@@ -57,15 +61,15 @@ def test_overtime_states_collapse_onto_twelve_all():
 def test_an_overtime_match_yields_overtime_states_from_a_single_perspective():
     m = build_match(winners=["Blue", "Red"] * 12 + ["Blue", "Red", "Red", "Red"])
     idx, rows, _, _ = extract.extract_match(m)
-    s = bl.score_states(pd.DataFrame(rows), pd.DataFrame([idx]))
+    s = bl.score_states(_frame([m]), pd.DataFrame([idx]))
     assert len(s) == len(rows) and s["y"].nunique() == 1
     assert (s["own"] + s["opp"]).max() == 27
 
 
 def test_surrender_padding_never_becomes_a_score_state_or_a_round_row():
     m = build_match(winners=["Red"] * 9 + ["Red"] * 4, surrender_from=9)
-    idx, rows, _, _ = extract.extract_match(m)
-    r = pd.DataFrame(rows)
+    idx = extract.extract_match(m)[0]
+    r = _frame([m])
     assert len(bl.score_states(r, pd.DataFrame([idx]))) == 10   # 9 played + surrender
     assert len(bl.round_rows(r)) == 9
 
@@ -116,11 +120,8 @@ def test_metrics_match_their_textbook_definitions_with_unit_weights():
 
 
 def test_the_attacker_rate_and_economy_model_fit_and_predict_probabilities():
-    rows = []
-    for i in range(12):
-        m = build_match(f"M{i}", map_name="Ascent" if i % 2 else "Bind")
-        rows += extract.extract_match(m)[1]
-    rr = bl.round_rows(pd.DataFrame(rows))
+    ms = [build_match(f"M{i}", map_name="Ascent" if i % 2 else "Bind") for i in range(12)]
+    rr = bl.round_rows(_frame(ms))
     r0 = bl.AttackerRate().fit(rr["map"], rr["y"])
     r1 = bl.EconLogit().fit(rr)
     for q in (r0.predict(rr["map"]), r1.predict(rr)):

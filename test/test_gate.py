@@ -63,6 +63,15 @@ META = fb.matrix_meta(norms_as_of=TRAIN_END,
                       min_coverage=5)
 
 
+@pytest.fixture(autouse=True)
+def _epoch_at_the_synthetic_split(monkeypatch):
+    """The gate takes its boundaries from the holdout constants; here they
+    are the synthetic frame's."""
+    from valwr.model import holdout
+    monkeypatch.setattr(holdout, "TRAIN_END", TRAIN_END)
+    monkeypatch.setattr(holdout, "VAL_END", VAL_END)
+
+
 def bundle(df, cols, fit=train.fit_logistic, **extra) -> dict:
     tr = df[df["started_at"] < TRAIN_END]
     model = fit(tr[cols].to_numpy(float), tr["target"].to_numpy(int))
@@ -72,6 +81,7 @@ def bundle(df, cols, fit=train.fit_logistic, **extra) -> dict:
             "boundaries": {"train_end": TRAIN_END, "val_end": VAL_END,
                            "development_end": META["development_end"]},
             "slices": split.slice_digests(df, split.Boundaries(TRAIN_END, VAL_END, len(df))),
+            "fitted_on_validation": [],
             **extra}
 
 
@@ -153,6 +163,49 @@ def test_the_gate_refuses_a_candidate_whose_record_reaches_the_slice(df, change,
     change(cand)
     out = run(cand, bundle(df, ["d_noise"]), df)
     assert out["fit"].status == "FAIL" and why in out["fit"].detail, out["fit"].detail
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda b: b.update(best="mystery model", estimators={"mystery model": lambda f: np.full(len(f), 0.5)}),
+     "not a model the gate knows"),
+    (lambda b: b.update(fitted_on_validation=["calibrator"]), "uses calibrator"),
+    (lambda b: b.pop("fitted_on_validation"), "does not record fitted_on_validation"),
+])
+def test_the_gate_refuses_what_it_cannot_place_or_what_the_bundle_admits(df, change, why):
+    cand = bundle(df, SIGNAL)
+    change(cand)
+    out = gate.evaluate_gate(cand, bundle(df, ["d_noise"]), df, META, df, META,
+                             draws=5, boot=200)
+    fit = next(r for r in out if r.name == "fit")
+    assert fit.status == "FAIL" and why in fit.detail, fit.detail
+
+
+def test_the_gate_takes_its_boundaries_from_the_epoch_not_the_matrix(df, monkeypatch):
+    """A matrix built at other boundaries is refused, whatever it says."""
+    from valwr.model import holdout
+    monkeypatch.setattr(holdout, "VAL_END", VAL_END + 86400)
+    out = run(bundle(df, SIGNAL), bundle(df, ["d_noise"]), df)
+    assert out["slice"].status == "FAIL" and "val_end" in out["slice"].detail
+
+
+def test_a_gate_run_that_crashes_is_still_ledgered(df, tmp_path, monkeypatch):
+    path = tmp_path / "features.parquet"
+    fb.write_matrix(df, path, META)
+    good = tmp_path / "good.joblib"
+    joblib.dump(bundle(df, SIGNAL), good)
+    ledger = tmp_path / "gate_ledger.jsonl"
+    monkeypatch.setattr(gate, "GATE_LEDGER", ledger)
+    monkeypatch.setattr(gate, "evaluate_gate", lambda *a, **k: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        gate.main(["--candidate", str(good), "--incumbent", str(good), "--matrix", str(path)])
+    with pytest.raises(FileNotFoundError):
+        gate.main(["--candidate", str(tmp_path / "missing.joblib"), "--incumbent",
+                   str(good), "--matrix", str(path)])
+    import json
+    runs = [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines()]
+    assert [r["verdict"] for r in runs] == ["error", "error"]
+    assert "ZeroDivisionError" in runs[0]["requirements"]["error"]["detail"]
+    assert runs[1]["candidate_sha256"] is None
 
 
 def test_the_gate_refuses_matrices_that_disagree_on_a_target(df):

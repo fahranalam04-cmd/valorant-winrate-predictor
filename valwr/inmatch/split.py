@@ -8,10 +8,15 @@ only "is this development data?" (`DEVELOPMENT_END`, `is_development`,
 `assert_development`) and never names or labels a holdout set. Nothing
 fitted, tuned or tabulated may see a match that started at or after
 `DEVELOPMENT_END`. Extraction stores those rows with nothing but a
-`development` flag, in a separate directory this module never names: `load`
-reads only `<base>/development/`, filters by time again at read time,
+`development` flag, in a separate directory this module never names.
+
+`DEFAULT_DIR` is the development directory itself, not the extraction root
+above it: no public constant names the directory that holds the later rows.
+`load` reads only `<base>/<dataset>`, filters by time again at read time,
 asserts none slipped through, and raises if asked for anything but a
-development split.
+development split. In-match code and tests obtain rows only through `load`
+(or `valwr.inmatch.features`, which calls it); a static scan in the test
+suite fails any other Parquet reader of the in-match data (docs/INMATCH.md).
 
 The development split is the project's fixed calendar epoch, shared with the
 pre-match model (`EPOCH`, `TRAIN_END`, `VAL_END` in valwr/model/holdout.py):
@@ -33,11 +38,11 @@ from valwr.model.holdout import (DEVELOPMENT_END, EPOCH, TRAIN_END, VAL_END,
 DEV_SPLITS = ("train", "val", "test")
 DATASETS = ("rounds", "events", "match_index")
 
-DEFAULT_DIR = Path("D:/valwr/data/inmatch")
-# The only area of the extraction this module reads. Rows of later matches
-# live in a separate directory this module does not know the name of.
-DEV_SUBDIR = "development"
-# Joined onto match_index from <base>/development/dedup.parquet.
+# The development directory of the extraction: the only area this module
+# reads. Rows of later matches live in a separate directory this module does
+# not know the name of.
+DEFAULT_DIR = Path("D:/valwr/data/inmatch/development")
+# Joined onto match_index from <base>/dedup.parquet.
 DEDUP_COLS = ("kept_raw_id", "n_copies", "last_raw_id", "later_copy_differs")
 
 
@@ -85,7 +90,7 @@ def _read(base: Path, dataset: str, columns: list[str] | None,
     import pyarrow as pa
     import pyarrow.dataset as ds
 
-    path = base / DEV_SUBDIR / dataset
+    path = base / dataset
     if dataset == "dedup":
         files = [str(path.with_suffix(".parquet"))] \
             if path.with_suffix(".parquet").exists() else []
@@ -140,6 +145,9 @@ def load(dataset: str, splits: Iterable[str] = DEV_SPLITS, *,
     if dataset not in DATASETS:
         raise ValueError(f"unknown dataset {dataset!r}")
     base = Path(base)
+    if (base / "development").is_dir():
+        raise ValueError(f"{base} is the extraction root; pass its development "
+                         f"directory ({base / 'development'}) as base")
     bounds = bounds or boundaries()
     want = None if columns is None else list(columns) + ["match_id"]
     if want is not None and eligible_only and dataset == "match_index":

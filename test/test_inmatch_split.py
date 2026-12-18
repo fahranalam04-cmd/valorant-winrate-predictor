@@ -20,7 +20,7 @@ TRAIN_END, VAL_END = holdout.TRAIN_END, holdout.VAL_END
 @pytest.fixture
 def extracted(tmp_path):
     """Ten matches in each development slice, then four at or after the
-    development end."""
+    development end. Returns the development directory."""
     starts = ([TRAIN_END - (10 - i) * DAY for i in range(10)]
               + [TRAIN_END + i * DAY for i in range(10)]
               + [VAL_END + i * 3600 for i in range(10)])
@@ -36,9 +36,9 @@ def extracted(tmp_path):
                   "VALUES ('/x/matches/y', '{}', 0, 200, ?)", (body,))
     c.commit()
     c.close()
-    out = tmp_path / "out"
-    extract.run(f"file:{db.as_posix()}?mode=ro", out, log=lambda *_: None)
-    return out
+    dev = extract.development_dir(tmp_path / "out")
+    extract.run(f"file:{db.as_posix()}?mode=ro", dev, log=lambda *_: None)
+    return dev
 
 
 def test_the_loaders_refusal_is_a_holdout_violation():
@@ -46,14 +46,20 @@ def test_the_loaders_refusal_is_a_holdout_violation():
 
 
 def test_extraction_stores_later_rows_flagged_only_as_not_development(extracted):
-    import pandas as pd
-    import pyarrow.parquet as pq
-    idx = pd.concat([pq.read_table(extracted / area / "match_index").to_pandas()
-                     for area in extract.AREAS])
-    assert idx["development"].sum() == 30 and (~idx["development"]).sum() == 4
-    assert (idx["development"] == (idx["started_at"] < DEV_END)).all()
+    idx = split.load("match_index", base=extracted, eligible_only=False)
+    assert len(idx) == 30 and idx["development"].all()
+    # The four later matches went to the other area (counted, not read)...
+    assert extract._sealed_row_counts(extracted)["match_index"] == 4
+    # ...and the flag a later match is stored with says only that.
+    late = extract.extract_match(build_match("L", started_at=DEV_END))[0]
+    assert late["development"] is False
     # No holdout-set label is stored anywhere.
     assert not {"window", "set", "holdout"} & set(idx.columns)
+
+
+def test_the_loader_refuses_the_extraction_root(extracted):
+    with pytest.raises(ValueError, match="development directory"):
+        split.load("rounds", base=extracted.parent)
 
 
 @pytest.mark.parametrize("name", ["confirm", "prospective", "gap", "holdout", "all"])
@@ -112,7 +118,7 @@ def test_each_split_gets_exactly_its_calendar_slice(extracted):
 
 def test_the_loader_reads_nothing_outside_the_development_directory(extracted):
     import shutil
-    shutil.rmtree(extracted / extract.SEALED_SUBDIR)
+    shutil.rmtree(extract._layout(extracted)[2])
     for dataset in ("rounds", "events", "match_index"):
         assert len(split.load(dataset, base=extracted, eligible_only=False))
 

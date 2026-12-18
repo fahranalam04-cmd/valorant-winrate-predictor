@@ -248,12 +248,12 @@ def test_every_status_agrees_with_this_runs_outcomes():
     """Run last (test/conftest.py moves it). For every pytest-enforced entry:
     guarded and partial must have passed, FIRING must have failed.
 
-    A full run is one that collected every ledger guard. On a full run a
-    guard that only skipped fails the check -- an entry is not "guarded" by a
-    test that did not run -- unless its enforcement says it needs local files
-    (fl.LOCAL_ONLY), in which case the skip is reported, not hidden. A subset
-    run (one test, a `-k`, one file) judges the guards it ran and then skips
-    with the reason, so it is never a false failure and never a silent pass.
+    On a full run (conftest.FULL_RUN: nothing deselected, every test file
+    collected) every ledger guard must be a collected node id and must have
+    run: never collected, no outcome, or skipped -- in any of its
+    parametrized cases -- fails the check, unless its enforcement says it
+    needs local files (fl.LOCAL_ONLY), in which case the skip is reported. A
+    subset run judges the guards it ran, then skips with the reason.
     """
     import warnings
 
@@ -273,22 +273,50 @@ def test_every_status_agrees_with_this_runs_outcomes():
             wrong.append(f"{f['id']} is {f['status']} but {f['guard']} {got}")
         if f["status"] == "FIRING" and got == "passed":
             wrong.append(f"{f['id']} is FIRING but {f['guard']} passed")
-    not_collected = sorted({f["guard"] for f in entries} - conftest.COLLECTED)
-    if not not_collected:
-        wrong += [f"{f['id']} is {f['status']} but {f['guard']} only skipped"
+    if conftest.FULL_RUN:
+        wrong += [f"{f['id']} names {f['guard']}, which this full run never collected"
+                  for f in entries if f["guard"] not in conftest.COLLECTED]
+        wrong += [f"{f['id']} is {f['status']} but {f['guard']} skipped (a case or all)"
                   for f in skipped if f.get("enforcement") == "pytest"]
         wrong += [f"{f['id']} is {f['status']} but {f['guard']} recorded no outcome"
-                  for f in entries if conftest.OUTCOMES.get(f["guard"]) is None]
+                  for f in entries if f["guard"] in conftest.COLLECTED
+                  and conftest.OUTCOMES.get(f["guard"]) is None]
     assert not wrong, "\n".join(wrong)
     local = [f["id"] for f in skipped if f.get("enforcement") == fl.LOCAL_ONLY]
     if local:
         warnings.warn(f"not judged this run (guards skipped, {fl.LOCAL_ONLY}): "
                       + ", ".join(local), stacklevel=1)
-    if not_collected:
-        pytest.skip(f"subset run: {len(not_collected)} of {len(entries)} ledger "
-                    f"guards were not collected (judged {judged}); a full run "
-                    f"judges them all")
+    if not conftest.FULL_RUN:
+        pytest.skip(f"subset run (judged {judged} of {len(entries)} ledger guards); "
+                    f"a full run judges them all")
     assert judged, "a full run judged no ledger guard; the conftest hook is broken"
+
+
+def test_a_skipped_case_is_not_masked_by_a_passing_one(monkeypatch):
+    """conftest folds parametrized cases into one outcome per test: a skip in
+    any case survives a pass in another, in either order; a failure wins."""
+    import types
+
+    import conftest
+
+    def report(name, outcome, when="call"):
+        return types.SimpleNamespace(nodeid=f"test/test_x.py::{name}", when=when,
+                                     outcome=outcome, failed=outcome == "failed",
+                                     skipped=outcome == "skipped",
+                                     passed=outcome == "passed")
+
+    with monkeypatch.context() as mp:
+        got = {}
+        mp.setattr(conftest, "OUTCOMES", got)
+        for name, seq in {"a": ["passed", "skipped"], "b": ["skipped", "passed"],
+                          "c": ["skipped", "failed", "passed"], "d": ["passed"]}.items():
+            for i, outcome in enumerate(seq):
+                r = report(f"{name}[{i}]", outcome,
+                           when="setup" if outcome == "skipped" else "call")
+                conftest.pytest_runtest_logreport(r)
+        conftest.pytest_runtest_logreport(report("d[0]", "passed", when="teardown"))
+    assert got == {"test/test_x.py::a": "skipped", "test/test_x.py::b": "skipped",
+                   "test/test_x.py::c": "failed", "test/test_x.py::d": "passed"}
 
 
 def test_the_status_check_catches_a_ledger_that_lies(monkeypatch):
@@ -302,23 +330,26 @@ def test_the_status_check_catches_a_ledger_that_lies(monkeypatch):
     check = test_every_status_agrees_with_this_runs_outcomes
 
     @contextlib.contextmanager
-    def case(status, enforcement, got, collected=True):
+    def case(status, enforcement, got, collected=True, full=True):
         with monkeypatch.context() as mp:
             mp.setattr(fl, "load", lambda root=None: {"failures": [
                 {"id": "Z", "guard": G, "status": status, "enforcement": enforcement}]})
             mp.setattr(conftest, "OUTCOMES", {} if got is None else {G: got})
             mp.setattr(conftest, "COLLECTED", {G} if collected else set())
+            mp.setattr(conftest, "FULL_RUN", full)
             yield
 
-    def expect(status, got, exc, match, enforcement="pytest", collected=True):
-        with case(status, enforcement, got, collected):
+    def expect(status, got, exc, match, enforcement="pytest", collected=True, full=True):
+        with case(status, enforcement, got, collected, full):
             with pytest.raises(exc, match=match):
                 check()
 
     expect("guarded", "failed", AssertionError, "Z is guarded")
     expect("FIRING", "passed", AssertionError, "Z is FIRING")
     # A full run where the guard only skipped, or recorded nothing: not guarded.
-    expect("guarded", "skipped", AssertionError, "only skipped")
+    expect("guarded", "skipped", AssertionError, r"skipped \(a case or all\)")
+    # A guard the ledger names but the full run never collected.
+    expect("guarded", None, AssertionError, "never collected", collected=False)
     expect("guarded", None, AssertionError, "recorded no outcome")
     # ... unless the entry says it needs local files; then it is reported.
     with case("partial", fl.LOCAL_ONLY, "skipped"):
@@ -326,8 +357,10 @@ def test_the_status_check_catches_a_ledger_that_lies(monkeypatch):
             with pytest.raises(AssertionError, match="judged no ledger guard"):
                 check()
     # A subset run skips with the reason -- but still fails a lie it saw.
-    expect("guarded", None, pytest.skip.Exception, "subset run", collected=False)
-    expect("guarded", "failed", AssertionError, "Z is guarded", collected=False)
+    expect("guarded", None, pytest.skip.Exception, "subset run", collected=False,
+           full=False)
+    expect("guarded", "failed", AssertionError, "Z is guarded", collected=False,
+           full=False)
     with case("guarded", "pytest", "passed"):
         check()
     assert conftest.OUTCOMES is not None and "test/test_x.py::test_y" not in conftest.OUTCOMES

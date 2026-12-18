@@ -9,11 +9,16 @@ incumbent?
 Mechanical, on the development VALIDATION slice only, and it never reads a
 holdout. Each requirement prints PASS or FAIL, and any FAIL exits non-zero:
 
-  1. slice      the validation slice is development data, and neither model
-                trained on it
+  1. slice      the validation slice is this epoch's, cut at the holdout
+                constants (both matrices must record exactly those
+                boundaries), is development data, and neither model trained
+                on it
   2. fit        no component of the candidate was fitted on this validation
                 slice (the booster early-stops on it, the margin link is
                 fitted on it): scored here, those would grade their own work.
+                A model not in serving.COMPONENTS (nor a train-fitted
+                baseline) fails, and so does a bundle whose own
+                fitted_on_validation record is missing or non-empty.
                 And from the bundle's own record: trained in this epoch, with
                 a recorded train end and a train slice whose last match both
                 fall before the slice's train end
@@ -52,7 +57,8 @@ quarters rule adds almost nothing because a persistent effect moves all four
 quarters together. The honest remedy is more validation days (a later epoch),
 not a tuned multiplier; the rate is printed so a PASS is read accordingly.
 
-Every run is appended to GATE_LEDGER, so repeated attempts against the same
+Every run is appended to GATE_LEDGER -- a run that crashed too, as verdict
+"error" -- so repeated attempts against the same
 incumbent are countable; the count is printed.
 
 Each bundle is scored on a matrix built at its OWN norms (`norms_as_of` must
@@ -123,9 +129,24 @@ class Requirement:
         return self.status in ("PASS", "EXEMPT")
 
 
+def epoch_boundaries(n_matches: int = 0) -> split.Boundaries:
+    """This epoch's split, from the holdout constants -- never from a matrix."""
+    return split.Boundaries(holdout.TRAIN_END, holdout.VAL_END, n_matches,
+                            development_end=holdout.DEVELOPMENT_END)
+
+
+def boundary_problems(label: str, meta: dict) -> list[str]:
+    """Where a matrix's recorded split disagrees with this epoch's constants."""
+    want = {"epoch": holdout.EPOCH, "train_end": holdout.TRAIN_END,
+            "val_end": holdout.VAL_END, "development_end": holdout.DEVELOPMENT_END}
+    return [f"{label} matrix {k} {meta.get(k)}, this epoch's is {v}"
+            for k, v in want.items() if meta.get(k) != v]
+
+
 def validation_slice(df, meta: dict):
-    """The validation rows of a matrix, at the boundaries it was built with."""
-    b = split.from_matrix(meta)
+    """The validation rows of a matrix, at this epoch's boundaries (the
+    caller has checked the matrix was built at them: boundary_problems)."""
+    b = epoch_boundaries(int(meta.get("n_matches") or 0))
     df = split.apply(df, b).sort_values("started_at")
     df = df.drop_duplicates(subset="match_id", keep="first")
     va = df[df["slice"] == "val"]
@@ -183,6 +204,10 @@ def evaluate_gate(cand: dict, inc: dict, cand_df, cand_meta: dict,
                             f"candidate matrix built at norms "
                             f"{cand_meta.get('norms_as_of')}, candidate at "
                             f"{cand.get('norms_as_of')}")]
+    wrong = boundary_problems("candidate", cand_meta) + boundary_problems("incumbent",
+                                                                           inc_meta)
+    if wrong:
+        return [Requirement("slice", "FAIL", "; ".join(wrong))]
     df, va, b = validation_slice(cand_df, cand_meta)
     lo, hi = b.train_end, b.val_end
     problems = []
@@ -213,9 +238,24 @@ def evaluate_gate(cand: dict, inc: dict, cand_df, cand_meta: dict,
     # From the bundle's own record, not just its norms cutoff: the epoch it
     # was trained in, the train end it was given, and where its train slice
     # actually ended (split.slice_digests' "last" start time).
-    used = serving.COMPONENTS.get(cand["best"], ())
-    on_val = sorted(c for c in used if c in train.VALIDATION_FITTED)
+    # A model the gate cannot place is refused, not waved through: its
+    # components are read from serving.COMPONENTS (or it is a one-feature
+    # baseline fitted on train), AND from the bundle's own record.
+    from valwr.model.baselines import FittedBaseline
     fit = []
+    if cand["best"] in serving.COMPONENTS:
+        used = serving.COMPONENTS[cand["best"]]
+    elif isinstance(getattr(cand["estimators"].get(cand["best"]), "__self__", None),
+                    FittedBaseline):
+        used = ()
+    else:
+        used = ()
+        fit.append(f"{cand['best']!r} is not a model the gate knows "
+                   f"(serving.COMPONENTS); what it fitted on validation is unknown")
+    on_val = sorted(c for c in used if c in train.VALIDATION_FITTED)
+    if "fitted_on_validation" not in cand:
+        fit.append("the bundle does not record fitted_on_validation")
+    on_val = sorted(set(on_val) | set(cand.get("fitted_on_validation") or ()))
     if on_val:
         fit.append(f"{cand['best']!r} uses {', '.join(on_val)}, fitted on this "
                    f"validation slice; it cannot be judged on it")
@@ -340,11 +380,17 @@ def _commit() -> str | None:
 
 
 def record_run(ledger: Path, cand_path, inc_path, verdict: str, reqs) -> int:
-    """Append one gate run; return how many runs this incumbent has faced."""
-    inc_sha = _sha(inc_path)
+    """Append one gate run; return how many runs this incumbent has faced.
+    A bundle that cannot be read is recorded with a null hash, not skipped."""
+    def sha(path):
+        try:
+            return _sha(path)
+        except OSError:
+            return None
+    inc_sha = sha(inc_path)
     entry = {
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "commit": _commit(), "candidate_sha256": _sha(cand_path),
+        "commit": _commit(), "candidate_sha256": sha(cand_path),
         "incumbent_sha256": inc_sha, "verdict": verdict,
         "requirements": {r.name: {"status": r.status, "detail": r.detail,
                                   **({"numbers": r.numbers}
@@ -386,18 +432,23 @@ def main(argv=None) -> int:
     matrix = Path(args.matrix) if args.matrix else (
         config.load(require_key=False).database_path.parent / "features.parquet")
     inc_matrix = Path(args.incumbent_matrix) if args.incumbent_matrix else matrix
-    cand, inc = joblib.load(args.candidate), joblib.load(args.incumbent)
+    # Every attempt reaches the ledger, an attempt that crashed included.
     try:
-        cand_df, cand_meta = fb.read_matrix(matrix, expect=fb.expect_for_bundle(cand))
-        inc_df, inc_meta = fb.read_matrix(inc_matrix, expect=fb.expect_for_bundle(inc))
-    except fb.MatrixMismatch as e:
-        reqs = [Requirement("matrix", "FAIL", str(e))]
-        n = record_run(ledger, args.candidate, args.incumbent, "FAIL", reqs)
-        print(f"  FAIL  matrix   {e}\n  (attempt {n} against this incumbent)")
-        return 1
-
-    reqs = evaluate_gate(cand, inc, cand_df, cand_meta, inc_df, inc_meta,
-                         draws=args.draws, boot=args.boot)
+        cand, inc = joblib.load(args.candidate), joblib.load(args.incumbent)
+        try:
+            cand_df, cand_meta = fb.read_matrix(matrix, expect=fb.expect_for_bundle(cand))
+            inc_df, inc_meta = fb.read_matrix(inc_matrix, expect=fb.expect_for_bundle(inc))
+        except fb.MatrixMismatch as e:
+            reqs = [Requirement("matrix", "FAIL", str(e))]
+            n = record_run(ledger, args.candidate, args.incumbent, "FAIL", reqs)
+            print(f"  FAIL  matrix   {e}\n  (attempt {n} against this incumbent)")
+            return 1
+        reqs = evaluate_gate(cand, inc, cand_df, cand_meta, inc_df, inc_meta,
+                             draws=args.draws, boot=args.boot)
+    except Exception as e:
+        record_run(ledger, args.candidate, args.incumbent, "error",
+                   [Requirement("error", "FAIL", f"{type(e).__name__}: {e}")])
+        raise
     failed = [r.name for r in reqs if not r.ok]
     verdict = "FAIL" if failed else "PASS"
     n = record_run(ledger, args.candidate, args.incumbent, verdict, reqs)
