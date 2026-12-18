@@ -122,8 +122,13 @@ CHECK_MATCHES = {"match": 12, "round": 8}   # matches cut / swapped
 # unplayed round (and its events) from everything a candidate of either kind
 # gets, and, for match models, the moments of surrender from every state it
 # judges (see _drop_phantoms; round states are played rounds only). This one
-# line on the rounds reproduces the gate's training rows:
-PHANTOM_FILTER = 'rounds = rounds[rounds["post_played"].astype(bool)]'
+# line on the rounds reproduces the gate's training rows. It is for building
+# training rows: the gate has already removed those rounds before predict.
+# It is null-safe all the same: on a cut input the cut round's post_played is
+# null, and the round is kept (a plain astype(bool) raises on a nullable
+# boolean and drops the round on object dtype; review).
+PHANTOM_FILTER = ('rounds = rounds[rounds["post_played"].astype("boolean")'
+                  '.fillna(True).to_numpy(bool)]')
 # Every re-run and refit hands the candidate DISGUISED inputs: each match gets
 # a fresh random id, and every start time moves earlier by the same whole
 # number of weeks (1 to DISGUISE_MAX_WEEKS, drawn per check). Order, gaps, day
@@ -141,13 +146,19 @@ REFIT_SMALL_ERROR = 1e-3
 # inputs and returns a frozen model (fitted on validation, say) reproduces
 # the file too (review, E1: PASS at 3.9 SE). So the gate also fits on a
 # seeded random half of the declared training matches (disguised) and
-# predicts HALF_CHECK_MATCHES sampled validation matches. A learner that
-# learns from its inputs moves: the baseline table, the smallest learner the
-# gate knows, re-estimates every cell from the half and moves essentially
-# every state. FAIL when fewer than HALF_MIN_MOVED of the checked states move
-# by more than max(TOLERANCE, 2 x the refit's own error). The share leaves
-# room for states a model pins on purpose (a declared prior's 0-0 is about 5%
-# of match states and must not move) while a frozen model moves none.
+# predicts HALF_CHECK_MATCHES sampled validation matches. A state counts as
+# moved if it moves under that half refit OR under any of rule 5's
+# shuffled-label refits, which the gate runs anyway (their predictions on the
+# same states are kept; no extra fit). A learner that learns from its inputs
+# moves under one of them: the baseline table re-estimates every cell from
+# the half and moves essentially every state, and a learner whose fitted
+# state is coarse (coefficients rounded to 0.5, say) can learn the same
+# model from half the data, but not from shuffled outcomes (review). A
+# frozen model ignores matches and labels alike and moves under none. FAIL
+# when fewer than HALF_MIN_MOVED of the checked states move by more than
+# max(TOLERANCE, 2 x the refit's own error). The share leaves room for
+# states a model pins on purpose (a declared prior's 0-0 is about 5% of
+# match states and must not move) while a frozen model moves none.
 HALF_CHECK_MATCHES = 2_000
 HALF_MIN_MOVED = 0.01
 # predictions = GATE_REFIT: the prediction file is the gate's own fit of the
@@ -1849,7 +1860,23 @@ def _logit(p) -> np.ndarray:
     return np.log(p / (1 - p))
 
 
-def _prior_baseline(prep: "_Prepared", have: dict) -> tuple[dict, dict]:
+def _fit_weight(offset: np.ndarray, x: np.ndarray, y: np.ndarray, iters: int = 50) -> float:
+    """The one weight w of logit p = offset + w * x, by Newton's method (no
+    intercept). 0 when x carries nothing."""
+    w = 0.0
+    for _ in range(iters):
+        p = 1.0 / (1.0 + np.exp(-(offset + w * x)))
+        h = float(np.sum(x * x * p * (1 - p)))
+        if not h > 0:
+            break
+        step = float(np.sum(x * (y - p))) / h
+        w += step
+        if abs(step) < 1e-12:
+            break
+    return w
+
+
+def _prior_baseline(prep: "_Prepared", have: dict) -> tuple[dict, dict, dict, tuple]:
     """The baseline of a match model that declares a prior: B1 plus the
     prior. A logistic fitted on train with two inputs, B1's logit and the
     prior's logit, both for the perspective team, and no intercept, so it
@@ -1868,20 +1895,42 @@ def _prior_baseline(prep: "_Prepared", have: dict) -> tuple[dict, dict]:
     X, ok = feats(tr)
     beta = _newton_logit(X[ok], tr["y"].to_numpy(np.float64)[ok]) if ok.any() \
         else np.array([1.0, 0.0])
-    out, one = {}, {}
+    out, one, val_x = {}, {}, (np.zeros((0, 2)), np.zeros(0, bool))
     for sp in ("val", "test"):
         st = prep.states[sp]
         if not len(st):
             out[sp] = one[sp] = np.zeros(0)
             continue
         Xs, oks = feats(st)
+        if sp == "val":
+            val_x = (Xs, oks)
         out[sp] = np.where(oks, 1.0 / (1.0 + np.exp(-(Xs @ beta))), prep.base[sp])
         # The prior at weight 1 on top of B1: no weight learned on train-era
         # priors, so a train-era prior that was over-confident cannot shrink
         # the validation-era prior's skill out of the baseline (review, E3).
         one[sp] = np.where(oks, 1.0 / (1.0 + np.exp(-(Xs[:, 0] + Xs[:, 1]))), prep.base[sp])
     return out, one, {"b1_logit_coef": float(beta[0]), "prior_logit_coef": float(beta[1]),
-                      "train_states": int(ok.sum())}
+                      "train_states": int(ok.sum())}, val_x
+
+
+def _oracle_baseline(prep: "_Prepared", val_x: tuple, y: np.ndarray,
+                     fit_rows: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """B1 + the prior at the one weight that fits the VALIDATION states in
+    fit_rows best (logit p = B1 logit + w x prior logit, no intercept, so it
+    stays antisymmetric). An oracle in the baseline's favour: the gap between
+    a train-era weight and the validation era's cannot be scored as in-match
+    gain (review: a hand-set weight between the fitted weight and 1 passed
+    with no in-match skill). Returns its validation predictions, w, and the
+    weight fitted on all validation states (reported)."""
+    X, ok = val_x
+    w = w_all = 0.0
+    m = fit_rows & ok
+    if m.any():
+        w = _fit_weight(X[m, 0], X[m, 1], y[m].astype(np.float64))
+    if ok.any():
+        w_all = _fit_weight(X[ok, 0], X[ok, 1], y[ok].astype(np.float64))
+    p = np.where(ok, 1.0 / (1.0 + np.exp(-(X[:, 0] + w * X[:, 1]))), prep.base["val"])
+    return p, float(w), float(w_all)
 
 
 def prior_manifest_path(table) -> Path:
@@ -2033,20 +2082,23 @@ def _refit(cand, learn: _Learning | None, learn_err: str | None, pool: "_Pool",
 
 def _half_refit(cand, learn: "_Learning | None", learn_err, pool: "_Pool",
                 val: pd.DataFrame, st_by, keys, file_p, refit_err, all_ids,
-                seed) -> Requirement:
-    """Rule 3, half_refit: fit on a seeded random half of the declared training
-    matches (disguised) must move the predictions on sampled validation
-    matches. A learner that returns the same model whatever it is handed
-    (frozen: fitted elsewhere, e.g. on validation, and baked in) does not."""
+                seed) -> tuple["Requirement | None", "dict | None"]:
+    """Rule 3, half_refit, first part: fit on a seeded random half of the
+    declared training matches (disguised) and predict sampled validation
+    matches. Returns (a FAIL if it could not run, else None) and the state
+    _half_refit_verdict decides on, once rule 5's shuffled-label refits have
+    predicted the same rows. A learner that returns the same model whatever
+    it is handed (frozen: fitted elsewhere, e.g. on validation, and baked in)
+    moves under neither."""
     if cand.fit is None:
-        return Requirement("half_refit", "3", "FAIL", "no fit(inputs, labels) callable")
+        return Requirement("half_refit", "3", "FAIL", "no fit(inputs, labels) callable"), None
     if learn is None:
         return Requirement("half_refit", "3", "FAIL", f"the gate cannot build the training "
-                           f"inputs: {learn_err}")
+                           f"inputs: {learn_err}"), None
     mids = np.sort(pd.unique(bl._obj(learn.lab_tr["match_id"])).astype(object))
     if len(mids) < 2:
         return Requirement("half_refit", "3", "FAIL", "fewer than two training matches: "
-                           "no half to refit on")
+                           "no half to refit on"), None
     rng = np.random.default_rng([seed, 13])
     half = set(mids[rng.choice(len(mids), len(mids) // 2, replace=False)])
     check = _sample(list(st_by), HALF_CHECK_MATCHES, rng)
@@ -2065,28 +2117,53 @@ def _half_refit(cand, learn: "_Learning | None", learn_err, pool: "_Pool",
         _release()
         p = _rerun_all(model, pool, val.iloc[rows], keys, d)
     except CandidateError as e:
-        return Requirement("half_refit", "3", "FAIL", f"the half refit could not be run: {e}")
-    delta = np.abs(p - file_p[rows])
-    moved = float(np.mean(~(delta <= tol)))         # NaN counts as moved
+        return Requirement("half_refit", "3", "FAIL",
+                           f"the half refit could not be run: {e}"), None
+    return None, {"p": p, "rows": rows, "ref": file_p[rows], "tol": tol, "half": len(half),
+                  "n_train": len(mids), "n_check": len(check)}
+
+
+def _half_refit_verdict(st: dict, shuffled_p: list) -> Requirement:
+    """Rule 3, half_refit, the decision: a checked state counts as moved if
+    the half refit OR any shuffled-label refit (rule 5's) moved it by more
+    than the tolerance. NaN counts as moved."""
+    ref, tol = st["ref"], st["tol"]
+    delta = np.abs(st["p"] - ref)
+    moved_half = ~(delta <= tol)
+    moved_shuf = np.zeros(len(ref), bool)
+    for q in shuffled_p:
+        moved_shuf |= ~(np.abs(q - ref) <= tol)
+    moved_any = moved_half | moved_shuf
+    moved = float(np.mean(moved_any)) if len(ref) else 0.0
     ok = moved >= HALF_MIN_MOVED
+    share = (lambda m: float(np.mean(m)) if len(m) else 0.0)
     return _req(
         "half_refit", "3", ok,
-        f"fit on a random half ({len(half):,} of {len(mids):,}) of the declared training "
-        f"matches (disguised), predicted on {len(check):,} validation matches "
-        f"({len(rows):,} states): {moved:.1%} of the states moved by more than {tol:.1e} "
-        f"(needs at least {HALF_MIN_MOVED:.0%})"
-        + ("" if ok else ". fit returns the same model whatever it is handed: its "
-           "fitted part does not come from the declared training matches (a frozen "
-           "model, e.g. one fitted on validation)"),
-        moved_share=moved, threshold=tol, half_train=len(half), checked_states=len(rows),
+        f"fit on a random half ({st['half']:,} of {st['n_train']:,}) of the declared "
+        f"training matches (disguised) and on {len(shuffled_p)} shuffled-label "
+        f"training sets (rule 5's refits), predicted on {st['n_check']:,} validation "
+        f"matches ({len(ref):,} states): {moved:.1%} of the states moved by more than "
+        f"{tol:.1e} under at least one of them (half refit alone {share(moved_half):.1%}, "
+        f"shuffled refits alone {share(moved_shuf):.1%}; needs at least "
+        f"{HALF_MIN_MOVED:.0%})"
+        + ("" if ok else ". fit returns the same model whatever matches and outcomes it "
+           "is handed: its fitted part does not come from the declared training "
+           "matches (a frozen model, e.g. one fitted on validation, or one with no "
+           "fitted part at all)"),
+        moved_share=moved, moved_share_half=share(moved_half),
+        moved_share_shuffled=share(moved_shuf), shuffled_refits=len(shuffled_p),
+        threshold=tol, half_train=st["half"], checked_states=len(ref),
         max_change=float(np.nanmax(delta)) if len(delta) else 0.0)
 
 
 def _shuffled(cand, learn: _Learning | None, pool: "_Pool", val: pd.DataFrame, keys,
-              y_true, blue, base_c, rows, all_ids, seed, p_true) -> Requirement:
+              y_true, blue, base_c, rows, all_ids, seed, p_true,
+              keep: "tuple | None" = None) -> Requirement:
     """Rule 5, reported only (status INFO): the learner refitted on training
     outcomes permuted within day, and on their complement. See the rule 5
-    comment at the top of this module for why it no longer decides."""
+    comment at the top of this module for why it no longer decides. With
+    keep = (rows, list), each shuffled refit's predictions on those rows are
+    appended to the list (half_refit decides on them)."""
     if cand.fit is None or learn is None:
         return Requirement("shuffled", "5", "INFO", "not run: no learner to refit "
                            "(see refit); reported only, never deciding")
@@ -2103,7 +2180,8 @@ def _shuffled(cand, learn: _Learning | None, pool: "_Pool", val: pd.DataFrame, k
             p_true = _rerun_all(_call_fit(cand.fit, learn.inputs(d),
                                           d.frame(learn.lab_tr)), pool, val, keys, d)
         draws = shuffle_draws(cand.fit, learn, pool, val, keys, y_true, blue, base_c,
-                              rows, all_ids, seed, pairs=SHUFFLE_PAIRS, disguise=d)
+                              rows, all_ids, seed, pairs=SHUFFLE_PAIRS, disguise=d,
+                              keep=keep)
     except CandidateError as e:
         return Requirement("shuffled", "5", "INFO", f"not run: refit failed ({e}); "
                            f"reported only, never deciding")
@@ -2137,7 +2215,8 @@ def _subset_learning(learn: _Learning, mids: set) -> _Learning:
 
 def shuffle_draws(fit, learn: _Learning, pool: "_Pool", val: pd.DataFrame, keys, y_true,
                   blue, base_c, rows, all_ids, seed, *, pairs: int,
-                  disguise: "_Disguise | None" = None) -> list[dict]:
+                  disguise: "_Disguise | None" = None,
+                  keep: "tuple | None" = None) -> list[dict]:
     """Refit `fit` on within-day permutations of the training labels and on
     their complements; per refit, on true validation outcomes, the log-loss
     gain over the baseline `base_c` and over a constant (the refit's own
@@ -2154,6 +2233,8 @@ def shuffle_draws(fit, learn: _Learning, pool: "_Pool", val: pd.DataFrame, keys,
         for half, yy in (("permuted", perm), ("complement", 1 - perm)):
             model = _call_fit(fit, x_tr, d.frame(learn.lab_tr.assign(y=yy.astype(np.int8))))
             p = _rerun_all(model, pool, val, keys, d)
+            if keep is not None:
+                keep[1].append(p[keep[0]].copy())
             c = np.where(blue, p, 1 - p) if blue is not None else p
             const = float(np.mean(yy))
             cc = (np.where(blue, const, 1 - const) if blue is not None
@@ -2319,9 +2400,9 @@ def _judge(cand: Candidate, box: list, *, check_seed, boot, report_draws, prepar
             if have is not None:
                 matches["prior_blue"] = (pd.Series(bl._obj(matches["match_id"]))
                                          .map(have).to_numpy(np.float64))
-    prior_base = prior_one = prior_coef = None
+    prior_base = prior_one = prior_coef = prior_val_x = None
     if have is not None:
-        prior_base, prior_one, prior_coef = _prior_baseline(prep, have)
+        prior_base, prior_one, prior_coef, prior_val_x = _prior_baseline(prep, have)
 
     # --- the gate's training inputs; then let go of what is no longer needed
     try:
@@ -2578,13 +2659,16 @@ def _judge(cand: Candidate, box: list, *, check_seed, boot, report_draws, prepar
     reqs["refit"], p_true = _refit(cand, learn, learn_err, pool, val, keys, p_val,
                                    all_ids, rng)
     _mem("refit")
-    reqs["half_refit"] = _half_refit(cand, learn, learn_err, pool, val, st_by, keys, p_val,
+    half_fail, half_st = _half_refit(cand, learn, learn_err, pool, val, st_by, keys, p_val,
                                      reqs["refit"].numbers.get("max_error"), all_ids,
                                      check_seed)
     _mem("half refit")
+    shuffled_p = []
     reqs["shuffled"] = _shuffled(cand, learn, pool, val, keys, y_val, blue, b_prim_c,
-                                 primary_rows, all_ids, check_seed, p_true)
-    del learn, p_true
+                                 primary_rows, all_ids, check_seed, p_true,
+                                 keep=(half_st["rows"], shuffled_p) if half_st else None)
+    reqs["half_refit"] = half_fail or _half_refit_verdict(half_st, shuffled_p)
+    del learn, p_true, half_st, shuffled_p
     _mem("shuffled (reported)")
 
     # --- rule 7: opening AUC (fails) and pooled AUC (flags) ---------------
@@ -2628,29 +2712,50 @@ def _judge(cand: Candidate, box: list, *, check_seed, boot, report_draws, prepar
               f" and >= {MIN_DAYS} days")
     numbers = dict(info)
     if prior_base is not None:
-        # Also against B1 + the prior at weight 1; the rule must hold against both.
+        # Also against B1 + the prior at weight 1 and at the validation-fitted
+        # weight; the rule must hold against all three baselines.
+        ok_fit = ok
         d_one = log_loss_rows(prior_one["val"], y_val) - log_loss_rows(c_val, y_val)
         d_one = np.where(np.abs(d_one) < NUMERIC_NOISE, 0.0, d_one)
         ok_one, info_one = primary_decision(d_one[primary_rows], t_val[primary_rows],
                                             boot=boot)
         ok = ok and ok_one
+        # And against B1 + the prior at the weight fitted on these validation
+        # states themselves: deliberately in the baseline's favour.
+        p_or, w_or, w_or_all = _oracle_baseline(prep, prior_val_x, y_val, primary_rows)
+        d_or = log_loss_rows(p_or, y_val) - log_loss_rows(c_val, y_val)
+        d_or = np.where(np.abs(d_or) < NUMERIC_NOISE, 0.0, d_or)
+        ok_oracle, info_or = primary_decision(d_or[primary_rows], t_val[primary_rows],
+                                              boot=boot)
+        del p_or, d_or
+        ok = ok and ok_oracle
         detail = detail.replace(
             "B1 + the declared prior (a logistic on train)",
             f"B1 + the declared prior, fitted weight (a logistic on train: B1 logit x "
             f"{prior_coef['b1_logit_coef']:.3f}, prior logit x "
             f"{prior_coef['prior_logit_coef']:.3f})", 1)
+        fails = [n for n, o in (("the fitted weight", ok_fit), ("weight 1", ok_one),
+                                 ("the validation-fitted weight", ok_oracle)) if not o]
         detail += (f"; over B1 + the prior at weight 1: {info_one['gain']:+.5f}, SE "
                    f"{info_one['se']:.5f} (larger of day {info_one['se_day']:.5f} and "
-                   f"7-day block {info_one['se_block']:.5f}); the rule must hold "
-                   f"against both baselines"
-                   + ("" if ok_one else " and fails against weight 1"))
+                   f"7-day block {info_one['se_block']:.5f}); over B1 + the prior at the "
+                   f"weight fitted on these validation states (prior logit x {w_or:.3f}; "
+                   f"fitted on all validation states it would be {w_or_all:.3f}): "
+                   f"{info_or['gain']:+.5f}, SE {info_or['se']:.5f} (larger of day "
+                   f"{info_or['se_day']:.5f} and 7-day block {info_or['se_block']:.5f}); "
+                   f"the rule must hold against all three baselines"
+                   + (f" and fails against {', '.join(fails)}" if fails else ""))
         d1 = log_loss_rows(b_val, y_val) - log_loss_rows(c_val, y_val)
         g1 = float(d1[primary_rows].mean())
         detail += f". Reported, not deciding: gain over plain B1 {g1:+.5f}"
         numbers.update(gain_over_b1=g1, prior_baseline=prior_coef,
                        gain_vs_fitted_weight=info["gain"], se_vs_fitted_weight=info["se"],
                        gain_vs_weight_one=info_one["gain"], se_vs_weight_one=info_one["se"],
-                       weight_one=info_one)
+                       weight_one=info_one,
+                       gain_vs_validation_weight=info_or["gain"],
+                       se_vs_validation_weight=info_or["se"], validation_weight=info_or,
+                       validation_prior_weight=w_or,
+                       validation_prior_weight_all_states=w_or_all)
     if kind == "round":
         tb = val["t_bucket"].to_numpy()
         floors = {}

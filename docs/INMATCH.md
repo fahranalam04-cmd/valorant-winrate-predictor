@@ -706,6 +706,13 @@ data (MA-3 vs MA-2, ×10⁻³ ± SE):
 * At round 0 the prediction is the prior itself. Later rounds use
   sigmoid(T · logit), where the temperature T is fitted on fit()'s
   hold-out window.
+* **How MA-2 uses the prior.** At round 0 it returns the raw prior
+  exactly; nothing fitted touches it. From round 1 on, the prior logit
+  enters as three terms (alone, × rounds played / 24, and × its square).
+  Their weights are fitted on train with B1's logit and the other inputs
+  (L2 logistic, C = 1), then scaled by the temperature (T = 1.038 in the
+  final model). The final model's effective prior weight falls from about
+  0.63 at round 1 to 0.41 at round 12 and 0.25 at round 24.
 
 **Designs.**
 
@@ -746,6 +753,8 @@ SEs):
 | MA-2 vs B1 + prior | +3.71 ± 0.46 | +2.81 ± 0.38 |
 | MA-2 vs B1 + prior at weight 1 | +4.61 ± 0.74 | +3.53 ± 0.55 |
 | MA-1 vs B1 + prior at weight 1 | +0.83 ± 0.58 | +0.59 ± 0.42 |
+| MA-2 vs B1 + prior, oracle weight | +3.70 ± 0.47 | +2.81 ± 0.38 |
+| MA-1 vs B1 + prior, oracle weight | -0.08 ± 0.14 | -0.13 ± 0.13 |
 | MA-3 vs B1 + prior | +3.91 ± 0.49 | +3.12 ± 0.40 |
 | MA-2 vs MA-1 | +3.78 ± 0.44 | +2.94 ± 0.35 |
 | MA-3 vs MA-2 | +0.21 ± 0.25 | +0.31 ± 0.20 |
@@ -757,16 +766,26 @@ model that declares a prior against that baseline. Two small differences
 from the gate's version: the gate fits on its own perspective-team logit of
 B1, and it uses Newton's method instead of C = 10⁴.
 
-**"B1 + prior at weight 1"** is the gate's second baseline:
-logit B1 + logit prior, both for the perspective team, with nothing fitted
-on train-era priors. A match candidate must beat both. On inner-val it is
-worse than the fitted version (+0.17 ± 1.01 over B1 on close states,
-against +1.07 ± 0.47), because the prior is over-confident there.
+**The gate's three baselines.** A match model that declares a prior must
+beat all three. Each is logit B1 + w × logit prior, both logits for the
+perspective team:
+
+1. **Fitted weight:** w (and B1's coefficient) fitted on train. This is
+   the "B1 + prior" reference above.
+2. **Weight 1:** nothing fitted on train-era priors. On inner-val it is
+   worse than the fitted version (+0.17 ± 1.01 over B1 on close states,
+   against +1.07 ± 0.47), because the prior is over-confident there.
+3. **Oracle weight:** w fitted on the judged validation close states
+   themselves, an oracle in the baseline's favour. Fitted the same way on
+   the inner-val close states, w = 0.520 (0.464 on inner-train). MA-2
+   beats it by +3.70 ± 0.47 ×10⁻³ on close states and +2.81 ± 0.38 on
+   all states. MA-1 does not (-0.08 ± 0.14).
 
 **Chosen: MA-2.**
 
 * MA-2 beats MA-1 by 8.6 SE on close states, B1 + prior by 8.0 SE and
-  B1 + prior at weight 1 by 6.2 SE.
+  B1 + prior at weight 1 by 6.2 SE and B1 + prior at the oracle weight by
+  7.9 SE.
 * MA-3 beats MA-2 by only 0.8 SE on close states (block SE 0.25), and
   1.5 SE on all states. The rule needs more than 2 SE, so MA-2 stands.
   With surrender states in the data the close-state gap was 1.8 SE (first
@@ -945,6 +964,35 @@ same path:
 
 The gate needs at least 1%.
 
+**Dry judgement, synthetic data.** A test
+(`test_the_real_candidate_modules_pass_the_gates_contract_on_synthetic_data`)
+runs the real modules `match_ma2.py` and `round_mb2.py` through
+`gate.judge`:
+
+* loaded as the gate loads them;
+* on the gate tests' synthetic world, with surrenders;
+* with a time-forward prior table and a manifest from `prior.write_manifest`;
+* with their files written by `tools/inmatch_models.write_candidate`, the
+  code path of the real files;
+* with the modules' paths pointed at a temporary folder.
+
+Every requirement runs. None of predictions, surrender, slice, declared,
+consistency, no-future, antisymmetry, refit, half-refit, opening or sanity
+fails. The primary and calibration are not asserted on a synthetic world.
+
+**Static check of the real files**, keys only, with the gate's own state
+builders:
+
+* The MA-2 file holds exactly the gate's 1,600,070 required states
+  (766,553 val + 833,517 dev-test, after the 2,586 surrender states are
+  removed). The MB-2 file holds exactly 9,509,152 (4,532,895 +
+  4,976,257).
+* No file has a duplicate, a NaN, or a p outside (0, 1).
+* The declared training ids are exactly the gate's 84,228 eligible train
+  matches.
+* The prior passes `_check_prior` (manifest at e103a91, not dirty).
+* Every declared column exists in the data.
+
 ### Live serving
 
 * **MA-2 is not live-servable as it stands.** It reads round-start economy
@@ -1122,11 +1170,11 @@ never read. The declarations are read, and none is taken on trust:
 | `kind` | which rules apply | must equal `--kind` |
 | `predictions` | the keyed `p` | coverage and range; consistency and refit must reproduce it |
 | `predict` | re-runs | consistency, no-future, antisymmetry, opening |
-| `fit` | refits | must reproduce the file (refit), and must move it when fitted on half the training matches (half_refit); shuffled-label refits are reported (rule 5) |
+| `fit` | refits | must reproduce the file (refit), and must move it when fitted on half the training matches or on shuffled outcomes (half_refit); the shuffled-label refits' gains are reported (rule 5) |
 | `train_match_ids` | what the refit trains on | each must be an eligible development match starting before `TRAIN_END` by the gate's own index; one that is not is named, never silently dropped; the refit trains on exactly these, so a wrong list does not reproduce the file |
 | `train_end` | nothing else | must be at or before `TRAIN_END` |
 | `validation_fitted` | nothing | any entry is an immediate FAIL; nothing else is run. An undeclared component fitted on validation does not fail the refit by itself, which proves only that fit is deterministic. A fit that returns such a component frozen, whatever it is handed, fails half_refit. A component fitted on validation and combined with a part that is fitted on the training matches can pass both: the gate cannot see it, and the builder's honesty covers it |
-| `prior` (table, manifest, scheme) | `matches.prior_blue`; the baseline | the manifest checks above; `fitted_through` must precede each match's start by the gate's index (a declared date, which the gate cannot verify further); the 0-0 prediction must equal the prior; the primary test is decided against two baselines, B1 + prior at a fitted weight and B1 + prior at weight 1, and must pass both (rule 1); calibration and the rule-8 tables use the fitted-weight one |
+| `prior` (table, manifest, scheme) | `matches.prior_blue`; the baseline | the manifest checks above; `fitted_through` must precede each match's start by the gate's index (a declared date, which the gate cannot verify further); the 0-0 prediction must equal the prior; the primary test is decided against three baselines, B1 + prior at a weight fitted on train, at weight 1, and at the weight fitted on the validation primary states themselves, and must pass all three (rule 1); calibration and the rule-8 tables use the train-fitted-weight one |
 | `artifacts` | the ledger | hashed with the candidate file, its training ids, the prior table and manifest, and every module under `valwr/inmatch/` or a candidate folder that was loaded with it |
 | `columns` | what to load | a column the code needs but did not declare is missing, and the code fails |
 
@@ -1137,9 +1185,10 @@ reported only, rule 6 refuses anything fitted on validation, and rule 7's
 ceiling went from 0.60 to 0.58. After a model review, phantom rounds were
 removed from what candidates get and what is judged (below). After the
 final independent review:
-* rule 3 gained `half_refit`;
-* with a declared prior, rule 1 is decided against two prior baselines,
-  and calibration and the rule-8 tables use the prior baseline;
+* rule 3 gained `half_refit`, where a state counts as moved under the half
+  refit or under any of rule 5's shuffled-label refits;
+* with a declared prior, rule 1 is decided against three prior baselines,
+  and calibration and the rule-8 tables use the train-fitted one;
 * the 0.58 opening ceiling decides for match models only;
 * round candidates get unplayed rounds removed too.
 
@@ -1180,7 +1229,15 @@ reports the removed counts per split as `surrender` (status INFO).
 To reproduce the gate's training rows, a candidate author applies this one
 line to the rounds (`gate.PHANTOM_FILTER`):
 
-    rounds = rounds[rounds["post_played"].astype(bool)]
+    rounds = rounds[rounds["post_played"].astype("boolean").fillna(True).to_numpy(bool)]
+
+The line is for building training rows. `predict` never needs it: the gate
+has already removed those rounds from every input it hands over. It is
+null-safe all the same. On a cut input the cut round's `post_played` is
+null, and the line keeps that round. An earlier form,
+`rounds[rounds["post_played"].astype(bool)]`, raised on a nullable boolean
+("cannot convert float NaN to bool") and silently dropped the cut round on
+object dtype (review). On whole data the two keep exactly the same rows.
 
 Round candidates apply the same line. For match models the states are then
 exactly the rounds that remain, since every played round is a valid state.
@@ -1190,9 +1247,9 @@ unplayed rounds (review, E2: 540 of 964 unplayed rows reached one).
 
 | rule | requirement | decides? |
 |---|---|---|
-| 1 | Primary. A: the paired validation log-loss gain over the baseline on close states (abs(score difference) <= 2) must exceed 2 x the larger of the day-bootstrap and 7-day moving-block SEs. The baseline is B1. When a prior is declared there are two baselines, and the rule must hold against each. One is B1 + prior at a fitted weight: a logistic fitted by the gate on train, inputs the B1 logit and the prior logit for the perspective team, no intercept (so it stays antisymmetric), predicted on validation. The other is B1 + prior at weight 1: the B1 logit plus the prior logit. Both gains, both SEs and the fitted coefficients are printed. The gain over plain B1 is reported, not decided on. B: the same on all states against table + R1, and no time bucket's gain below -2 of its own SE (one-sided). Whole matches resample together: all rows of a match share its start day. 2,000 draws. | yes |
+| 1 | Primary. A: the paired validation log-loss gain over the baseline on close states (abs(score difference) <= 2) must exceed 2 x the larger of the day-bootstrap and 7-day moving-block SEs. The baseline is B1. When a prior is declared there are three baselines, and the rule must hold against each. One is B1 + prior at a fitted weight: a logistic fitted by the gate on train, inputs the B1 logit and the prior logit for the perspective team, no intercept (so it stays antisymmetric), predicted on validation. The second is B1 + prior at weight 1: the B1 logit plus the prior logit. The third is B1 + prior at the validation-fitted weight: the B1 logit plus w x the prior logit, with the single weight w fitted (no intercept) on the validation primary states themselves, the close states the rule is judged on; the weight fitted on all validation states is reported beside it. All three gains, SEs and weights are printed. The gain over plain B1 is reported, not decided on. B: the same on all states against table + R1, and no time bucket's gain below -2 of its own SE (one-sided). Whole matches resample together: all rows of a match share its start day. 2,000 draws. | yes |
 | 2 | Pooled validation ECE (10 equal-count bins) may exceed the baseline's by 0.005; it fails only when the excess over that margin is more than 2 SE of (candidate ECE - baseline ECE), whole matches resampled (200 draws). Both ECEs and the SE are printed; ECE is reported per score state (A) and per time bucket (B). The baseline is B1 (A) or table + R1 (B); with a declared prior it is B1 + prior at the fitted weight, named in the output. | yes |
-| 3 | `consistency`: `predict` re-run on every validation match, disguised, reproduces the file to 1e-9 (also on a sample with null-capable dtypes). `no_future`: cut at the start of every round (A; 12 matches), or after every state of every round (B; 8 matches), each call with fresh match ids, the predictions at or before the cut must not move by more than 1e-9. A cut keeps earlier rounds whole, nulls the cut round's `post_` columns and keeps its events only up to t. `refit`: `fit` on the declared training matches with their true labels, disguised, then run on all of validation (in chunks, like consistency), reproduces the file to 1e-9. `half_refit`: `fit` on a seeded random half of the declared training matches (disguised), then run on 2,000 sampled validation matches; at least 1% of those states must move by more than max(1e-9, 2 x the refit's error) when that error is at most 1e-3, and by more than 1e-9 otherwise (a missing or non-finite prediction counts as moved). A candidate with no fitted part at all (hand-set parameters) fails by design. The refit only proves that fit is deterministic: a fit that ignores its inputs and returns a frozen model (fitted on validation, say) reproduces the file and fails here. `refit` misses up to 1e-3 are reported as a determinism problem (row order, threads, an unseeded draw); a larger one as a lookup, an undeclared component or wrong training ids. A candidate that raises (or exits) on any of these fails. | yes |
+| 3 | `consistency`: `predict` re-run on every validation match, disguised, reproduces the file to 1e-9 (also on a sample with null-capable dtypes). `no_future`: cut at the start of every round (A; 12 matches), or after every state of every round (B; 8 matches), each call with fresh match ids, the predictions at or before the cut must not move by more than 1e-9. A cut keeps earlier rounds whole, nulls the cut round's `post_` columns and keeps its events only up to t. `refit`: `fit` on the declared training matches with their true labels, disguised, then run on all of validation (in chunks, like consistency), reproduces the file to 1e-9. `half_refit`: `fit` on a seeded random half of the declared training matches (disguised), then run on 2,000 sampled validation matches; the predictions of rule 5's shuffled-label refits on the same states are kept. A state counts as moved if it moves under the half refit OR under any shuffled-label refit; at least 1% of those states must move by more than max(1e-9, 2 x the refit's error) when that error is at most 1e-3, and by more than 1e-9 otherwise (a missing or non-finite prediction counts as moved). A candidate with no fitted part at all (hand-set parameters) fails by design. The refit only proves that fit is deterministic: a fit that ignores its inputs and returns a frozen model (fitted on validation, say) reproduces the file and fails here, since it moves under neither refit. An honest learner whose fitted state is coarse (coefficients rounded to 0.5, say) can learn the same model from half the data, but not from shuffled outcomes, so it passes. `refit` misses up to 1e-3 are reported as a determinism problem (row order, threads, an unseeded draw); a larger one as a lookup, an undeclared component or wrong training ids. A candidate that raises (or exits) on any of these fails. | yes |
 | 4 | A: Blue and Red swapped everywhere (columns, values, and the prior made 1 - prior) gives 1 - p to 1e-9 | yes |
 | 5 | Reported only (status INFO). `fit` refitted on train with outcomes permuted within day, and on the permutation's complement (one pair); each refit's log-loss gain on the primary states over the applicable baseline and over a constant, and its AUC. | no |
 | 6 | Every declared training match is an eligible development match starting before `TRAIN_END`, and `train_end` is at or before it. Nothing is fitted on validation (any `validation_fitted` entry fails). A declared prior passes the manifest checks, satisfies `fitted_through` < the match's start (else in-sample: FAIL), and equals the model's 0-0 prediction to 1e-9. Opening check: the 0-0 prediction of every validation match must not move when the match is renamed and its start shifted. | yes |
@@ -1281,6 +1338,39 @@ bucket floor, both explained below.
   by carrying round-start economy forward. Read a B gain by time bucket.
 * **A prior is defined for match models only.** A round model's opening
   state is held to the disguise check.
+* **With a prior, the third baseline's weight is fitted on validation, on
+  purpose.** In review, with the prior's calibration drifting between eras
+  (reported +-0.45 on train, +-0.15 on validation), the train-fitted weight
+  (0.07) and weight 1 missed the validation-optimal weight on opposite
+  sides. A B1 table + the prior at a hand-set weight of 0.5, with no in-match
+  skill, passed both, at 6.0 and 7.8 SE: anything between the two weights
+  was scored as in-match gain. The third baseline gets the one weight that
+  fits the validation primary states best: an oracle in the baseline's
+  favour, one parameter, no intercept, antisymmetric. It is deliberate and
+  conservative. It can only make the rule harder to pass, never easier. An
+  honest model with real in-match skill still passes all three: tested
+  with no drift, and in the reviewer's two drift worlds a model whose
+  prior weight was learned on train still cleared the validation-fitted
+  baseline by 13.5 to 29.2 SE (its in-match gain there is about 0.15).
+  Under drift such a model starts behind that baseline by the gap between
+  its weight and the validation-optimal one, so a small honest in-match
+  gain can be failed wrongly. That is the accepted cost.
+  Weight 1 is one of the weights it could pick, so on the primary states
+  its mean log loss is never worse than the weight-1 baseline's: the
+  weight-1 baseline now decides only through a difference in SE. It stays,
+  printed and deciding, as the review asked.
+* **With a prior, the 0-0 rows count in the primary.** The declared check
+  pins the candidate's 0-0 prediction to the raw prior, while the fitted
+  baselines may weight it. 0-0 is a close state, so those rows stay in the
+  primary rows. Each costs the candidate about 0.0004 log loss (review's
+  estimate), again in the baseline's favour.
+* **The widened tolerance of `half_refit` does not change a verdict.** It
+  widens above 1e-9 only when the refit missed the file by more than
+  0.5e-9. Above 1e-9 the refit itself fails, so the verdict is FAIL anyway.
+  Between 0.5e-9 and 1e-9 the tolerance is at most 2e-9; it could matter
+  only for a model whose every refit, halved or shuffled, moves 99% of the
+  checked states by less than 2e-9, which is rounding noise on a frozen
+  model.
 * **The checked matches, permutations and disguises are drawn from a random
   seed** that is recorded in the ledger. A builder cannot special-case them
   in advance, and a run can still be reproduced.
@@ -1304,6 +1394,9 @@ Independent days come out above the nominal 2.3%. With 24 very unequal days
 the SE. Persistent day effects are worse: 24 days hold about three and a
 half 7-day blocks, too few for any block bootstrap to see the persistence.
 The remedy is more validation days, a later epoch, not a tuned multiplier.
+With a declared prior the rule must hold against three baselines at
+once, so the chance of a false PASS can only be lower than these rates;
+the simulation is unchanged.
 Every run prints the false-PASS rates as a standing caveat, from
 `gate.FALSE_PASS_COUNTS`; the test re-runs the simulation, requires the same
 counts (and `gate.BUCKET_WRONG_FAIL_COUNTS`), and checks that this section
@@ -1412,41 +1505,54 @@ attempt.
   the primary test (it is B1).
 
 Run through the bench lock on development validation (36,840 matches, 24
-days; 84,228 training matches), 2026-12-18, smoke attempts 22 to 27, all
-on the final gate. Phantom rounds were removed for both kinds: 1,160
+days; 84,228 training matches), 2026-12-18, smoke attempts 30 to 35, all
+on the final gate (three prior baselines; half_refit counting the
+shuffled-label refits). Phantom rounds were removed for both kinds: 1,160
 surrender states and 5,542 phantom rounds from validation, 3,350 and
 16,963 from train, 1,426 and 7,172 from dev-test (round states: none, as
 they are played rounds only). The half refit fitted on 42,114 of the
-84,228 training matches and checked 2,000 validation matches. Memory
-figures are the peak working set and, in brackets, the peak commit
-(private bytes).
+84,228 training matches and checked 2,000 validation matches; rule 5's
+two shuffled-label refits fit on 20,000. Memory figures are the peak
+working set and, in brackets, the peak commit (private bytes).
 
-| candidate | verdict | failed | primary gain (SE) | half_refit moved | judge / wall | peak working set (commit) |
+| candidate | verdict | failed | primary gain (SE) | half_refit moved (half alone / shuffled alone) | judge / wall | peak working set (commit) |
 |---|---|---|---|---|---|---|
-| baseline, match | FAIL | primary only | 0 (0) | 100% | 81 s / 93 s | 1.98 GB (3.46 GB) |
-| keyed leak, match | FAIL | no_future (moved 0.635), calibration (ECE 0.0974 vs 0.0028) | +0.41378 (0.0009) | 100% | 98 s / 108 s | 1.98 GB (3.45 GB) |
-| surrender leak, match | FAIL | primary only | exactly 0 (0) | 100% | 86 s / 97 s | 1.95 GB (3.46 GB) |
-| frozen fit, match | FAIL | half_refit (0.0% moved), primary | 0 (0) | 0% | 75 s / 86 s | 1.79 GB (3.30 GB) |
-| baseline, round | FAIL | primary only | 0 (0) | 100% | 517 s / 546 s | 4.5 GB (5.93 GB) |
-| keyed leak, round | FAIL | declared (3.57e-01), no_future (moved 0.358), calibration (0.1091 vs 0.0034) | +0.36151 (0.0002) | 100% | 530 s / 560 s | 4.8 GB (6.23 GB) |
+| baseline, match | FAIL | primary only | 0 (0) | 100% (100% / 100%) | 82 s / 93 s | 1.83 GB (3.35 GB) |
+| keyed leak, match | FAIL | no_future (moved 0.635), calibration (ECE 0.0974 vs 0.0028) | +0.41378 (0.0009) | 100% | 100 s / 112 s | 1.97 GB (3.47 GB) |
+| surrender leak, match | FAIL | primary only | exactly 0 (0) | 100% | 87 s / 99 s | 1.85 GB (3.33 GB) |
+| frozen fit, match | FAIL | half_refit (0.0% moved), primary | 0 (0) | 0% (0% / 0%) | 78 s / 88 s | 1.81 GB (3.32 GB) |
+| baseline, round | FAIL | primary only | 0 (0) | 100% (100% / 100%) | 530 s / 560 s | 4.54 GB (5.99 GB) |
+| keyed leak, round | FAIL | declared (3.57e-01), no_future (moved 0.358), calibration (0.1091 vs 0.0034) | +0.36151 (0.0002) | 100% | 551 s / 584 s | 4.76 GB (6.28 GB) |
 
 The round leak no longer fails `opening`, which is reported only for round
 models (AUC at round 0: baseline 0.5297, leak 1.0000); the declared check
 and the no-future cuts catch it. Every other requirement passed, including
 refit and consistency to 0 for all six. The baseline and surrender-leak
-gains were exactly zero, not merely small.
+gains were exactly zero, not merely small. Keeping the shuffled refits'
+predictions on the checked states costs nothing measurable: the shuffled
+stage took 13.3 s against 13.6 s before (match) and 88.8 s against 85.2 s
+(round).
 
 **The half-refit threshold on real data.** Every honest learner here (B1,
-the round table + R1) moved 100% of its checked states when refitted on a
-random half of training; the frozen fit moved 0%. The threshold, 1% of
+the round table + R1) moved 100% of its checked states, under the half
+refit alone and under the shuffled refits alone; the frozen fit moved 0%
+under both. The threshold, 1% of
 checked states moving by more than the tolerance, sits far from both. It
-is low on purpose: a tiny-capacity model whose fit changes little with
-half the data (a table of a few hundred cells) still moves nearly every
-state by more than 1e-9, while a frozen model moves none.
+is low on purpose, and the half refit is not the only refit that counts.
+A small table re-estimated from half the data moves nearly every state by
+more than 1e-9, but a learner whose whole fitted state is coarse can learn
+exactly the same model from half the data. In review, a logistic with its
+coefficients rounded to 0.5 moved 0% under the half refit and was failed
+as frozen. Such a learner does move under shuffled outcomes, so a state
+counts as moved under the half refit OR under any of rule 5's
+shuffled-label refits. Those refits run anyway, and their predictions on
+the checked states are kept, so no extra fit is needed. A frozen model
+ignores matches and outcomes alike and moves under none.
 
 **Memory.** The peak working set is the whole process's. For the round
 kind it went from 5.73 GB to 4.24 GB in the memory work, then to 4.5 GB
-(4.8 GB with the round leak) in the final runs. The peak is reached during
+(4.8 GB with the round leak) in the runs after the half refit was added,
+and 4.54 GB (4.76 GB) in the final runs. The peak is reached during
 the full disguised refit's `fit`, before the half refit, which takes about
 23 s and does not raise it; the gate held 2.41 GB (2.71 GB) just before
 the refit inputs were built. The cause of the rise is not isolated: the
@@ -1454,7 +1560,7 @@ phantom removal now also runs inside `training_inputs` for round models,
 and the working set varies with how much Windows has trimmed. That is
 above the 4 GB target; the coordinator accepted 4.24 GB, with round runs
 made while nothing else runs, and the rise needs the same decision.
-Peak commit is 5.93 GB, but commit already reads
+Peak commit is 5.99 GB, but commit already reads
 1.21 GB right after the match index is read (working set 0.23 GB), so
 commit overstates what the run needs.
 
@@ -1476,7 +1582,7 @@ commit overstates what the run needs.
   widths), disguised. The frames account for about 0.7 GB: training
   events 402 MB, training state keys 239 MB, training rounds 72 MB. The
   rest is temporaries and allocator slack not yet returned. The lean
-  candidate's own fit then reached 4.24 GB (4.5 GB in the final runs, at
+  candidate's own fit then reached 4.24 GB (4.54 GB in the final runs, at
   the same stage; cause not isolated).
 
 At the candidate boundary nothing changed: candidates get plain keys and

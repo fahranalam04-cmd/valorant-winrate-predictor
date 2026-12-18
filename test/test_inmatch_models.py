@@ -593,3 +593,113 @@ def test_candidate_files_declare_the_contract():
     assert a.columns["events"] == [] and b.columns["events"]
     assert b.prior is None and b.notes["offline_only"] is True
     assert round_model.OFFLINE_ONLY is True
+
+
+# --------------------------------------------------------------------------
+# Dry judgement: the real candidate modules through the gate's whole judge,
+# on the gate tests' synthetic world (no real data, no ledger).
+
+DRY_MUST_NOT_FAIL = ("predictions", "surrender", "slice", "declared", "consistency",
+                     "no_future", "antisymmetry", "refit", "half_refit", "opening", "sanity")
+
+
+def _gate_tests():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parent / "test_inmatch_gate.py"
+    spec = importlib.util.spec_from_file_location("gate_tests_for_dry_judgement", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def dry_world():
+    """Synthetic development data in the real train / validation / dev-test
+    windows (every fourth match surrendered), and a weak time-forward prior
+    for every match, as tools/inmatch_prior.py would write it."""
+    gt = _gate_tests()
+    data = gt.synth(seed=5, per_day={"train": 20, "val": 40, "test": 10}, surrender_every=4)
+    idx = data.index
+    sp = gate._split_of(idx)
+    rng = np.random.default_rng(11)
+    p = 1 / (1 + np.exp(-rng.normal(0, 0.3, len(idx))))
+    is_train = sp == "train"
+    table = pd.DataFrame({
+        "match_id": idx["match_id"].astype(str).to_numpy(object),
+        "started_at": idx["started_at"].to_numpy(np.int64), "p": p,
+        "fitted_through": np.where(is_train, prior.CUTOFFS[-1] - prior.GAP - 1,
+                                   prior.TRAIN_END - prior.GAP - 1).astype(np.int64),
+        "source": np.where(is_train, f"fold{len(prior.CUTOFFS)}", "train-model")})
+    assert (table["fitted_through"] < table["started_at"]).all()
+    return data, sp, table
+
+
+def _dry_candidate(name, data, sp, table, out):
+    """The real module, loaded as the gate loads it, with its files written by
+    tools/inmatch_models.write_candidate (the code path of the real files)
+    into `out`, and the module's paths pointed there."""
+    import dataclasses
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(gate.ROOT) / "tools"))
+    import inmatch_models as im
+    path = Path(gate.__file__).resolve().parent / "candidates" / f"{name}.py"
+    cand, _ = gate.load_candidate(path)
+    kind = cand.kind
+    tpath = out / "prior.parquet"
+    table.to_parquet(tpath, index=False)
+    prior.write_manifest(tpath, "tools/inmatch_prior.py table", prior.SCHEME)
+    pr = dict(zip(table["match_id"], table["p"]))
+    idx = data.index
+    m = pd.DataFrame({"match_id": idx["match_id"].astype(str).to_numpy(object),
+                      "started_at": idx["started_at"].to_numpy(np.int64),
+                      "map": idx["map"].astype(str).to_numpy(object),
+                      "winner": idx["winner"].astype(str).to_numpy(object)})
+    m["prior_blue"] = m["match_id"].map(pr).to_numpy(np.float64)
+    r_sp = gate._split_of(data.rounds)
+    e_sp = gate._split_of(data.events) if len(data.events) else np.zeros(0, object)
+
+    def inputs(s, sample):
+        mm = m[sp == s].reset_index(drop=True)
+        if kind == "match":
+            cols = [*match_model.ROUND_COLUMNS, "post_state_valid"]
+            return im.assemble_match_inputs(mm, data.rounds.loc[r_sp == s, cols]
+                                            .reset_index(drop=True))
+        r = data.rounds.loc[r_sp == s, round_model.ROUND_COLUMNS].reset_index(drop=True)
+        e = data.events.loc[e_sp == s, round_model.EVENT_COLUMNS].reset_index(drop=True)
+        return im.assemble_round_inputs(mm.drop(columns=["winner", "prior_blue"]), r, e,
+                                        sample=sample)
+    xtr, lab = inputs("train", True)
+    design = cand.notes["design"]
+    im.write_candidate(kind, design, xtr, lab, lambda s: inputs(s, False)[0], out)
+    stem = f"{kind}_{design}"
+    cand.predict.__globals__["DIR"] = out          # where _predict reads its pickle
+    cand.predict.__globals__["_model"] = None
+    return dataclasses.replace(
+        cand, predictions=out / f"{stem}.predictions.parquet",
+        train_match_ids=out / f"{stem}.train_ids.txt",
+        artifacts=[out / f"{stem}.model.pkl"],
+        prior=None if cand.prior is None else {**cand.prior, "table": tpath})
+
+
+@pytest.mark.parametrize("name", ["match_ma2", "round_mb2"])
+def test_the_real_candidate_modules_pass_the_gates_contract_on_synthetic_data(
+        dry_world, tmp_path, monkeypatch, name):
+    """Every requirement runs, and none fails for a contract, declaration,
+    prior, refit, half-refit, no-future, swap, opening or sanity reason. (The
+    primary and calibration are not asserted: the synthetic world is not the
+    real one.)"""
+    data, sp, table = dry_world
+    monkeypatch.setattr(gate, "LEDGER", tmp_path / "ledger.jsonl")
+    monkeypatch.setattr(gate, "ARTIFACT_ROOTS", (*gate.ARTIFACT_ROOTS, tmp_path))
+    monkeypatch.setitem(gate.CHECK_MATCHES, "round", 3)
+    cand = _dry_candidate(name, data, sp, table, tmp_path)
+    res = gate.judge(cand, data, check_seed=7, report_draws=50)
+    got = {r.name: r for r in res.requirements}
+    assert {n for n, _ in gate.ALL_REQUIREMENTS} <= set(got)
+    not_run = {n: r.detail for n, r in got.items() if r.status == "NOT RUN"}
+    assert not not_run, not_run
+    failed = {n: got[n].detail for n in DRY_MUST_NOT_FAIL if not got[n].ok}
+    assert not failed, failed
+    assert not (tmp_path / "ledger.jsonl").exists()

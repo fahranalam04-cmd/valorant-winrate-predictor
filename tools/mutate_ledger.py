@@ -430,10 +430,15 @@ MUTATIONS: dict[str, tuple[str, str, str, str]] = {
               "    ok = moved >= HALF_MIN_MOVED",
               "    ok = True",
               "half refit no longer required to move the predictions"),
+    "IG16c": ("valwr/inmatch/gate.py",
+              "    ok = moved >= HALF_MIN_MOVED",
+              "    ok = True",
+              "half refit no longer required to move the predictions"),
     "IG17": ("valwr/inmatch/gate.py",
-             "        ok = ok and ok_one",
-             "        ok = ok",
-             "the prior-at-weight-1 baseline no longer decides"),
+             "        one[sp] = np.where(oks, 1.0 / (1.0 + np.exp(-(Xs[:, 0] + Xs[:, 1]))), "
+             "prep.base[sp])",
+             "        one[sp] = out[sp]",
+             "the prior-at-weight-1 baseline built as the fitted-weight one"),
     "IG19": ("valwr/inmatch/gate.py",
              '    if kind == "match":\n        reqs["opening"] = _req("opening", "7",',
              '    if True:\n        reqs["opening"] = _req("opening", "7",',
@@ -454,9 +459,56 @@ MUTATIONS: dict[str, tuple[str, str, str, str]] = {
            '            "BUCKET_SE_FLOOR = 2.0",\n',
            '            "BUCKET_SE_FLOOR  = 2.0",\n',
            "a registered anchor that no longer matches its file"),
+    "IG20": ("valwr/inmatch/gate.py",
+             "        ok = ok and ok_oracle",
+             "        ok = ok",
+             "the validation-fitted prior weight baseline no longer decides"),
+    "IG21": ("valwr/inmatch/gate.py",
+             "    moved_any = moved_half | moved_shuf",
+             "    moved_any = moved_half",
+             "shuffled-label refits no longer count as moving"),
+    "IG22": ("valwr/inmatch/gate.py",
+             "                  '.fillna(True).to_numpy(bool)]')",
+             "                  '.to_numpy(bool)]')",
+             "documented phantom filter not null-safe on cut inputs"),
+    "IM4a": ("valwr/inmatch/candidates/match_ma2.py",
+             "    return _model.predict(x)\n",
+             '    return _model.predict(x).rename(columns={"p": "prob"})\n',
+             "match candidate's predict breaks the output contract (no p column)"),
+    "IM4b": ("valwr/inmatch/candidates/round_mb2.py",
+             "    return _model.predict(x)\n",
+             '    return _model.predict(x).rename(columns={"p": "prob"})\n',
+             "round candidate's predict breaks the output contract (no p column)"),
 }
 
 # Guard node for an entry whose guard is parametrized, overriding the ledger's.
+# Guards that need the copy to be a git checkout (the gate writes the commit
+# into a prior's manifest and refuses one without it). For these the fresh
+# copy gets a throwaway repository with one empty commit (the copy's files
+# stay untracked: only a HEAD is needed) -- never the working tree's .git.
+NEEDS_GIT = {"IM4a", "IM4b"}
+
+
+def remove_copy(tree: Path) -> None:
+    """Delete a disposable copy, read-only files included (git makes its
+    object files read-only, which a plain rmtree cannot remove on Windows)."""
+    import os
+    import stat
+
+    def force(func, path, _exc):
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    shutil.rmtree(check_tree(tree), onexc=force)
+
+
+def git_checkout(tree: Path) -> None:
+    check_tree(tree)
+    for cmd in (["init", "-q"],
+                ["-c", "user.name=mutate_ledger", "-c", "user.email=mutate@localhost",
+                 "commit", "-q", "--allow-empty", "-m", "disposable copy for mutate_ledger"]):
+        subprocess.run(["git", *cmd], cwd=tree, check=True, capture_output=True)
+
+
 NODES = {"H4": "test/test_holdout.py::test_every_entry_point_opens_the_development_connection"
                "[tools/improve.py]"}
 
@@ -560,6 +612,8 @@ def main(argv=None) -> int:
         return 2
     fresh = args.tree is None
     try:
+        if fresh and NEEDS_GIT & set(args.ids or MUTATIONS) and not args.dry_run:
+            git_checkout(tree)
         where = imports_from(tree)
         if tree not in where.parents:
             print(f"refused: valwr imports from {where}, not the copy at {tree}")
@@ -584,7 +638,7 @@ def main(argv=None) -> int:
         return 1 if bad else 0
     finally:
         if fresh:
-            shutil.rmtree(tree, ignore_errors=True)
+            remove_copy(tree)
 
 
 if __name__ == "__main__":

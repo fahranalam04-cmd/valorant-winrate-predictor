@@ -93,10 +93,17 @@ def _matches(splits) -> pd.DataFrame:
 
 def load_match_inputs(splits) -> tuple[Inputs, pd.DataFrame]:
     m = _matches(splits)
+    r = split.load("rounds", splits, columns=[*match_model.ROUND_COLUMNS, "post_state_valid"])
+    return assemble_match_inputs(m, r.drop(columns=["split"]))
+
+
+def assemble_match_inputs(m: pd.DataFrame, r: pd.DataFrame) -> tuple[Inputs, pd.DataFrame]:
+    """Model A's inputs from a match frame (match_id, started_at, map, winner,
+    prior_blue) and the rounds: unplayed rounds removed, as the gate does; a
+    state at every remaining round with a valid score state."""
     if m["prior_blue"].isna().any():
         raise RuntimeError(f"{int(m['prior_blue'].isna().sum())} matches lack a prior")
-    r = split.load("rounds", splits, columns=[*match_model.ROUND_COLUMNS, "post_state_valid"])
-    r = match_model.played_rounds(r.drop(columns=["split"]))     # as the gate does
+    r = match_model.played_rounds(r)                              # as the gate does
     st = r.loc[r["post_state_valid"].to_numpy(bool), ["match_id", "round_no"]]
     st = pd.DataFrame({"match_id": bl._obj(st["match_id"]),
                        "round_no": st["round_no"].to_numpy(np.int64)})
@@ -114,6 +121,15 @@ def load_round_inputs(splits, *, sample: bool,
     m = _matches(splits).drop(columns=["winner", "prior_blue"])
     r = split.load("rounds", splits, columns=round_model.ROUND_COLUMNS).drop(columns=["split"])
     e = split.load("events", splits, columns=round_model.EVENT_COLUMNS).drop(columns=["split"])
+    return assemble_round_inputs(m, r, e, sample=sample, whole_from=whole_from)
+
+
+def assemble_round_inputs(m: pd.DataFrame, r: pd.DataFrame, e: pd.DataFrame, *,
+                          sample: bool, whole_from: int | None = None
+                          ) -> tuple[Inputs, pd.DataFrame]:
+    """Model B's inputs from a match frame and the rounds and events: unplayed
+    rounds and their events removed, as the gate does; states on the gate's
+    10 s grid."""
     r, e = round_model.drop_unplayed(r, e)                         # as the gate does
     grids = []
     mids = pd.unique(bl._obj(m["match_id"]))
@@ -244,6 +260,23 @@ def select_match(args) -> dict:
     pr_persp = np.where(blue_va, pr_blue.to_numpy(np.float64), 1 - pr_blue.to_numpy(np.float64))
     p_one = 1.0 / (1.0 + np.exp(-(match_model._logit(b1_persp) + match_model._logit(pr_persp))))
     preds["B1+prior@1"] = np.where(blue_va, p_one, 1 - p_one)          # back to Blue's view
+    # The gate's third baseline: B1 logit + w x prior logit, w fitted on the
+    # judged rows themselves (here: the inner-val close states), an oracle
+    # weight in the baseline's favour. Newton's method on the one weight.
+    zb, zp = match_model._logit(b1_persp), match_model._logit(pr_persp)
+    yb_va = f_va["match_id"].map(dict(zip(lab["match_id"], lab["y"]))).to_numpy(np.float64)
+    y_persp = np.where(blue_va, yb_va, 1 - yb_va)
+    cl = np.abs(sb - sr) <= gate.CLOSE_MAX_DIFF
+    w = 0.0
+    for _ in range(100):
+        q = 1.0 / (1.0 + np.exp(-(zb[cl] + w * zp[cl])))
+        step = float(np.sum(zp[cl] * (y_persp[cl] - q)) / np.sum(zp[cl] ** 2 * q * (1 - q)))
+        w += step
+        if abs(step) < 1e-12:
+            break
+    res["oracle_prior_weight"] = w
+    p_or = 1.0 / (1.0 + np.exp(-(zb + w * zp)))
+    preds["B1+prior@oracle"] = np.where(blue_va, p_or, 1 - p_or)      # back to Blue's view
     designs = args.designs.split(",") if args.designs else match_model.DESIGNS
     for d in designs:
         with Peak(f"fit {d}") as pk:
@@ -284,6 +317,8 @@ def select_match(args) -> dict:
     for a_, b_ in (("B1", "B1+prior"), ("B1", "B1+prior@1"), ("B1", "MA-1"),
                    ("B1+prior", "MA-1"), ("B1+prior", "MA-2"), ("B1+prior", "MA-3"),
                    ("B1+prior@1", "MA-1"), ("B1+prior@1", "MA-2"), ("B1+prior@1", "MA-3"),
+                   ("B1+prior@oracle", "MA-1"), ("B1+prior@oracle", "MA-2"),
+                   ("B1+prior@oracle", "MA-3"),
                    ("MA-1", "MA-2"), ("MA-2", "MA-3")):
         if a_ not in c or b_ not in c:
             continue
@@ -384,15 +419,29 @@ def _round_rows(x: Inputs) -> pd.DataFrame:
 
 
 def final(args) -> dict:
-    kind, design = args.kind, args.design
-    CANDIDATES.mkdir(parents=True, exist_ok=True)
-    keys = gate.KEYS[kind]
+    kind = args.kind
     if kind == "match":
         xtr, lab = load_match_inputs(["train"])
-        fitter = match_model.fit
     else:
         xtr, lab = load_round_inputs(["train"], sample=True)
-        fitter = round_model.fit
+
+    def split_inputs(sp):
+        return load_match_inputs([sp])[0] if kind == "match" else \
+            load_round_inputs([sp], sample=False)[0]
+    return write_candidate(kind, args.design, xtr, lab, split_inputs, CANDIDATES)
+
+
+def write_candidate(kind: str, design: str, xtr: Inputs, lab: pd.DataFrame,
+                    split_inputs, out_dir: Path) -> dict:
+    """Fit `design` on the training inputs, predict the validation and
+    dev-test inputs (split_inputs("val"), split_inputs("test")), and write the
+    candidate's three files into out_dir: <kind>_<design>.predictions.parquet,
+    .train_ids.txt and .model.pkl. The real candidate files come from here
+    (final), and so do the synthetic ones the tests judge."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    keys = gate.KEYS[kind]
+    fitter = match_model.fit if kind == "match" else round_model.fit
     ids = sorted(set(bl._obj(xtr.matches["match_id"])))
     if int(xtr.matches["started_at"].max()) >= TRAIN_END:
         raise AssertionError("a training match at or after TRAIN_END")
@@ -404,8 +453,7 @@ def final(args) -> dict:
            "fit_peak_gb": pk.gb, **model.info}
     preds = []
     for sp in ("val", "test"):
-        x = load_match_inputs([sp])[0] if kind == "match" else \
-            load_round_inputs([sp], sample=False)[0]
+        x = split_inputs(sp)
         with Peak(f"predict {sp}") as pq_:
             preds.append(predict_chunked(model, x, keys))
         out[f"predict_{sp}_min"], out[f"predict_{sp}_peak_gb"] = pq_.seconds / 60, pq_.gb
@@ -414,10 +462,10 @@ def final(args) -> dict:
         gc.collect()
     p = pd.concat(preds, ignore_index=True)
     stem = f"{kind}_{design}"
-    p.to_parquet(CANDIDATES / f"{stem}.predictions.parquet", index=False)
-    (CANDIDATES / f"{stem}.train_ids.txt").write_text("\n".join(ids) + "\n", encoding="utf-8")
+    p.to_parquet(out_dir / f"{stem}.predictions.parquet", index=False)
+    (out_dir / f"{stem}.train_ids.txt").write_text("\n".join(ids) + "\n", encoding="utf-8")
     import pickle
-    with open(CANDIDATES / f"{stem}.model.pkl", "wb") as fh:
+    with open(out_dir / f"{stem}.model.pkl", "wb") as fh:
         pickle.dump(model, fh)
     _log(f"wrote {stem}: {len(p):,} predictions, {len(ids):,} training ids")
     return out

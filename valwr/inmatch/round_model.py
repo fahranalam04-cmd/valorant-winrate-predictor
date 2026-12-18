@@ -210,7 +210,7 @@ def drop_unplayed(rounds: pd.DataFrame, events: pd.DataFrame
     """Rounds never played (a surrender's padding) and any events on them
     removed, as the gate does for every candidate: the rounds through the
     gate's filter (match_model.played_rounds, gate.PHANTOM_FILTER)."""
-    played = rounds["post_played"].astype(bool).to_numpy()
+    played = rounds["post_played"].astype("boolean").fillna(True).to_numpy(bool)
     if played.all():
         return rounds.reset_index(drop=True), events
     gone = rounds.loc[~played, ["match_id", "round_no"]]

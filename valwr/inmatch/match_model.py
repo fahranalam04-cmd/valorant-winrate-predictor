@@ -226,7 +226,7 @@ def played_rounds(rounds: pd.DataFrame) -> pd.DataFrame:
     """The rounds a match model sees: every round never played (a surrender's
     padding, the moment of surrender included) removed, as the gate does
     (gate.PHANTOM_FILTER, gate._drop_phantoms)."""
-    rounds = rounds[rounds["post_played"].astype(bool)]
+    rounds = rounds[rounds["post_played"].astype("boolean").fillna(True).to_numpy(bool)]
     return rounds.reset_index(drop=True)
 
 

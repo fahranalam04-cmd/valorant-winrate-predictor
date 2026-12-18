@@ -1514,7 +1514,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "half refit no longer required to move the predictions (valwr/inmatch/gate.py): guard went red [1 failed in 10.23s]"
+   "mutation": "half refit no longer required to move the predictions (valwr/inmatch/gate.py): guard went red [1 failed in 10.40s]"
   },
   {
    "id": "IG16b",
@@ -1524,17 +1524,17 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "half refit no longer required to move the predictions (valwr/inmatch/gate.py): guard went red [1 failed in 26.74s]"
+   "mutation": "half refit no longer required to move the predictions (valwr/inmatch/gate.py): guard went red [1 failed in 27.41s]"
   },
   {
    "id": "IG17",
-   "what": "Prior under-weighting: the baseline learned the prior's weight on over-confident train-era priors, so a no-skill 'B1 + prior at weight 1' candidate was credited about 37% of the prior's own gain. A second baseline at weight 1 now decides as well.",
-   "evidence": "valwr/inmatch/gate.py::judge (ok_one)",
+   "what": "Prior under-weighting: the baseline learned the prior's weight on over-confident train-era priors, so a no-skill 'B1 + prior at weight 1' candidate was credited about 37% of the prior's own gain. A second baseline at weight 1 was added. It now guards reported numbers only: the verdict is decided by the validation-fitted-weight baseline (IG20), which dominates it.",
+   "evidence": "valwr/inmatch/gate.py (weight-1 baseline: one[sp])",
    "guard": "test/test_inmatch_gate.py::test_the_prior_at_weight_one_is_a_baseline_too",
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "the prior-at-weight-1 baseline no longer decides (valwr/inmatch/gate.py): guard went red [1 failed in 20.92s]"
+   "mutation": "the prior-at-weight-1 baseline built as the fitted-weight one (valwr/inmatch/gate.py): guard went red [1 failed in 21.29s]"
   },
   {
    "id": "IM3",
@@ -1595,6 +1595,76 @@
    "enforcement": "pytest",
    "mutation_verified": true,
    "mutation": "a registered anchor that no longer matches its file (tools/mutate_ledger.py): guard went red [1 failed in 2.03s]"
+  },
+  {
+   "id": "IG16c",
+   "what": "Frozen fit, round kind: a round model frozen in fit must fail the half refit.",
+   "evidence": "valwr/inmatch/gate.py::_half_refit_verdict",
+   "guard": "test/test_inmatch_gate.py::test_a_frozen_round_model_fails_the_half_refit",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "half refit no longer required to move the predictions (valwr/inmatch/gate.py): guard went red [1 failed in 27.04s]"
+  },
+  {
+   "id": "IG20",
+   "what": "A prior weight hand-set between the two baselines (fitted and weight 1) let a no-skill candidate pass at 6.0 and 7.8 SE under prior calibration drift. A third baseline, with the prior's weight fitted on the judged validation rows, must also be beaten.",
+   "evidence": "valwr/inmatch/gate.py::judge (ok_oracle)",
+   "guard": "test/test_inmatch_gate.py::test_a_hand_set_prior_weight_between_the_baselines_is_not_in_match_skill",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "the validation-fitted prior weight baseline no longer decides (valwr/inmatch/gate.py): guard went red [1 failed in 56.04s]"
+  },
+  {
+   "id": "IG21",
+   "what": "The half refit wrongly failed an honest learner with quantised coefficients (0% moved). A state now counts as moved under the half refit OR under the shuffled-label refits.",
+   "evidence": "valwr/inmatch/gate.py::_half_refit_verdict (moved_any)",
+   "guard": "test/test_inmatch_gate.py::test_a_coarse_honest_learner_moves_under_shuffled_labels",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "shuffled-label refits no longer count as moving (valwr/inmatch/gate.py): guard went red [1 failed in 19.85s]"
+  },
+  {
+   "id": "IG22",
+   "what": "The documented phantom filter crashed inside predict on cut inputs, where post_played is nulled.",
+   "evidence": "valwr/inmatch/gate.py (PHANTOM_FILTER)",
+   "guard": "test/test_inmatch_gate.py::test_the_documented_filter_is_the_gates_and_is_null_safe",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "documented phantom filter not null-safe on cut inputs (valwr/inmatch/gate.py): guard went red [1 failed in 4.67s]"
+  },
+  {
+   "id": "IM4a",
+   "what": "No test ran the real candidate modules through the whole judge, so a contract mismatch would have used up a real, ledgered attempt. A dry judgement on synthetic data now runs each candidate (match MA-2) and asserts that no contract, declaration, prior, refit, half-refit, no-future, swap, opening or sanity requirement fails.",
+   "evidence": "test/test_inmatch_models.py (dry_world); valwr/inmatch/candidates/match_ma2.py",
+   "guard": "test/test_inmatch_models.py::test_the_real_candidate_modules_pass_the_gates_contract_on_synthetic_data",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "match candidate's predict breaks the output contract (no p column) (valwr/inmatch/candidates/match_ma2.py): guard went red [1 failed in 13.88s]"
+  },
+  {
+   "id": "IM4b",
+   "what": "The same dry judgement for the round candidate (MB-2).",
+   "evidence": "valwr/inmatch/candidates/round_mb2.py",
+   "guard": "test/test_inmatch_models.py::test_the_real_candidate_modules_pass_the_gates_contract_on_synthetic_data",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "round candidate's predict breaks the output contract (no p column) (valwr/inmatch/candidates/round_mb2.py): guard went red [1 failed, 1 passed in 42.70s]"
+  },
+  {
+   "id": "IG23",
+   "what": "Known limit: an otherwise honest fit that loads one frozen validation-fitted piece passes every gate rule (shown at 3.6 SE). The trained part moves under the half refit, so the frozen part goes unseen.",
+   "evidence": "docs/INMATCH.md (validation_fitted row: 'the gate cannot see it')",
+   "guard": "test/test_inmatch_models.py::test_candidate_fit_reads_nothing_from_disk_and_follows_its_inputs",
+   "status": "partial",
+   "enforcement": "pytest",
+   "mutation_verified": false,
+   "uncovered": "No guard is possible inside the gate. For the two real candidates, MA-2 and MB-2, it is covered only by the tests that block open, pickle.load and read_parquet during fit (IM2a, IM2b). Any other candidate relies on its builder's honesty."
   }
  ]
 }

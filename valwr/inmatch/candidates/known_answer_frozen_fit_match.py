@@ -5,8 +5,9 @@ and from then on returns that same model whatever inputs and labels it is
 given: a model fitted somewhere else (on validation, say) and baked into
 fit. The gate's refit on the declared training matches reproduces the file,
 because the model never changes, so the refit alone cannot tell. The
-half_refit rule fits on a random half of the training matches and requires
-the predictions to move; here they do not, and the candidate must FAIL
+half_refit rule fits on a random half of the training matches, keeps rule
+5's shuffled-label refits, and requires the predictions to move under at
+least one of them; here they move under none, and the candidate must FAIL
 there (and on the primary test, being B1). Run with --known-answer;
 ledgered as kind "smoke", never an attempt.
 """

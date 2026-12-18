@@ -60,6 +60,63 @@ Disclosed so the change cannot be mistaken for moving the goalposts.
   inner-validation gain over B1 + prior was +3.72 ± 0.46 (×10⁻³ log loss, close
   states) before the change and +3.71 ± 0.46 after.
 
+## Addendum 1 (2026-12-18, before any real attempt)
+
+An independent review after this file was first written found gaps in the
+gate. The rules below were added or changed at commit `e103a91`. No real
+attempt had been made. This addendum supersedes the table above where they
+differ.
+
+- **Two baselines for the match kind.** With a declared prior the candidate
+  must beat B1 + prior at the gate-fitted weight **and** B1 + prior at weight
+  1. Disclosure: MA-2's inner-validation gain over the weight-1 baseline
+  (+4.61 ± 0.74 ×10⁻³, close states) was computed after the rule was added,
+  not before. The rule was added because a review showed a no-skill candidate
+  being credited with part of the prior's gain, not because of MA-2.
+- **Half-refit rule (both kinds).** The gate refits on a seeded random half of
+  the declared training matches; at least 1% of checked validation states must
+  move. Added because a `fit` that ignored its inputs and returned a model
+  fitted on validation passed every deciding rule. This rule does not catch an
+  otherwise honest `fit` that loads one frozen piece from disk; for MA-2 and
+  MB-2 that is covered by tests that block file reads during `fit`.
+- **Unplayed rounds are removed for the round kind too**, from every input a
+  round candidate receives. MB-2's predictions did not change (max difference
+  0 over 9,509,152 rows).
+- **Round kind: the opening AUC ceiling is reported, not judged.** The label
+  at the start of round 0 is the pistol round's winner, not a pre-match
+  quantity. It still decides for the match kind.
+- **Memory accepted:** match runs peak near 2 GB. Round runs peaked at
+  4.5–4.8 GB with trivial candidates and will be higher with MB-2; they run
+  alone, after checking free memory.
+- **On a FAIL:** the verdict is reported and work stops. The per-state tables
+  of a failed run are not used to design a later attempt.
+
+## Addendum 2 (2026-12-18, before any real attempt)
+
+A second, narrow independent review of the addendum-1 rules demonstrated one
+wrong PASS and one wrong FAIL on synthetic data. Both were fixed before any
+real attempt.
+
+- **Three baselines for the match kind.** A no-skill candidate with a hand-set
+  prior weight between the fitted weight and 1 passed the two-baseline rule
+  when the prior's calibration drifted between eras. The candidate must now
+  also beat B1 + prior at a weight fitted on the judged validation rows
+  themselves. That gives the baseline one parameter tuned on the data it is
+  judged on, on purpose; the accepted cost is that a small honest gain under
+  drift could be failed. Disclosure: MA-2's inner-validation gain over this
+  baseline (+3.70 ± 0.47 ×10⁻³, close states; weight 0.520) was computed after
+  the rule was added.
+- **Half-refit rule.** A state counts as moved if it moves under the half
+  refit or under any shuffled-label refit. An honest learner with heavily
+  rounded coefficients was wrongly failed before.
+- **Known limit, not closed by the gate:** an otherwise honest `fit` that
+  loads one piece fitted on validation passes every rule. For MA-2 and MB-2
+  this is covered only by tests that block file reads during `fit`.
+- **Not yet exercised on real data:** no known-answer candidate declares a
+  prior, so MA-2's attempt is the first real run of the three-baseline rule.
+  If that rule crashes rather than judges, the attempt still counts.
+- **Round memory:** trivial round candidates now peak at 4.5–4.8 GB.
+
 ## Conditions for running an attempt
 
 1. Working tree clean; the ledger line records the true commit.

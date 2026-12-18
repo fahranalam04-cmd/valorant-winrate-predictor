@@ -1634,6 +1634,38 @@ def test_phantom_rounds_are_removed_from_the_gate_tables_and_counted(surrendered
         statuses(out)
 
 
+def _apply_filter(rounds):
+    ns = {"rounds": rounds}
+    exec(G.PHANTOM_FILTER, {}, ns)
+    return ns["rounds"]
+
+
+def test_the_documented_filter_is_the_gates_and_is_null_safe(surrendered):
+    """gate.PHANTOM_FILTER keeps exactly the played rounds on whole data,
+    whatever the dtype of post_played. On a cut input (the cut round's post_
+    columns null) it neither raises nor drops the cut round (review: a plain
+    astype(bool) raised on a nullable boolean and dropped it on object)."""
+    r = surrendered.rounds
+    played = r["post_played"].to_numpy(bool)
+    for dt in (bool, "boolean", object):
+        got = _apply_filter(r.assign(post_played=r["post_played"].astype(dt)))
+        assert got.index.equals(r.index[played]), dt
+    prep = G.prepare("match", surrendered)
+    x = _inputs(prep, "val")
+    for dt in ("boolean", object):
+        # null-capable dtypes, as the gate's cut inputs have them
+        rr = x.rounds.copy()
+        for c in rr.columns:
+            if c.startswith(G.POST_PREFIX) and rr[c].dtype == bool:
+                rr[c] = rr[c].astype(dt)
+        xr = G.Inputs(rr, x.events, x.matches, x.states)
+        cut = G._truncate(xr, 5, None)
+        assert cut.rounds.loc[cut.rounds["round_no"] == 5, "post_played"].isna().all()
+        got = _apply_filter(cut.rounds)
+        assert len(got) == len(cut.rounds), dt               # rounds 0-5 all played
+        assert (got["round_no"] == 5).sum() == (cut.rounds["round_no"] == 5).sum(), dt
+
+
 def test_the_surrender_leak_finds_nothing_to_read(surrendered):
     """Its key (a state's own round with no buy) is gone: it is the baseline."""
     res = G.judge(_known("known_answer_surrender_leak_match"), surrendered, check_seed=2,
@@ -1826,7 +1858,8 @@ def test_a_fit_that_ignores_its_inputs_fails_the_half_refit(small):
     assert res.verdict == "FAIL"
     h = out["half_refit"]
     assert h.status == "FAIL" and h.numbers["moved_share"] == 0.0, h.detail
-    assert "whatever it is handed" in h.detail
+    assert "whatever matches and outcomes it is handed" in h.detail
+    assert h.numbers["moved_share_shuffled"] == 0.0 and h.numbers["shuffled_refits"] > 0
     assert out["refit"].ok and out["consistency"].ok, statuses(out)
 
 
@@ -1872,7 +1905,124 @@ def test_a_model_fitted_on_validation_and_frozen_in_fit_fails(data, prep_a):
     res, out = run(cand_v, data, prep_a)
     assert res.verdict == "FAIL"
     assert out["half_refit"].status == "FAIL", out["half_refit"].detail
+    assert out["half_refit"].numbers["moved_share_shuffled"] == 0.0
     assert out["refit"].ok, "the refit alone cannot see it"
+
+
+class _Quantised:
+    def __init__(self, w):
+        self.w = w
+
+    @staticmethod
+    def features(f):
+        d = (f["score_blue_before"] - f["score_red_before"]).to_numpy(float)
+        econ = (f["blue_remaining"] - f["red_remaining"]).to_numpy(float) / 1000
+        rp = (f["score_blue_before"] + f["score_red_before"]).to_numpy(float) / 24
+        return np.column_stack([d, econ, econ * rp, d * rp])
+
+    def __call__(self, x):
+        f = _blue_view(x)
+        p = np.clip(_sig(self.features(f) @ self.w), 1e-6, 1 - 1e-6)
+        return f[["match_id", "round_no"]].assign(p=p)
+
+
+def _fit_quantised(x, labels, step=0.5):
+    """An honest logistic whose every coefficient is rounded to `step`: half
+    the training data learns the same coefficients, shuffled outcomes do not."""
+    f = _blue_view(x)
+    y = f["match_id"].map(dict(zip(labels["match_id"].astype(str), labels["y"]))
+                          ).to_numpy(float)
+    w = _offset_logit(np.zeros(len(y)), _Quantised.features(f), y)
+    return _Quantised(np.round(w / step) * step)
+
+
+def test_a_coarse_honest_learner_moves_under_shuffled_labels(data, prep_a):
+    """Review: an honest learner whose fitted state is quantised learns the
+    same model from half the data (0% moved) and was failed as frozen. A
+    state also counts as moved under rule 5's shuffled-label refits."""
+    m = _fit_quantised(_inputs(prep_a, "train"), _labels(prep_a))
+    cand = G.Candidate("match", "quantised", pd.concat(
+        [m(_inputs(prep_a, sp)) for sp in ("val", "test")]), predict=m, fit=_fit_quantised,
+        train_match_ids=sorted(set(prep_a.states["train"]["match_id"])),
+        train_end=B.train_end)
+    out = run(cand, data, prep_a)[1]
+    h = out["half_refit"]
+    assert h.numbers["moved_share_half"] == 0.0, "precondition: the half refit alone fails"
+    assert h.status == "PASS" and h.numbers["moved_share_shuffled"] > 0.5, h.detail
+    assert h.numbers["shuffled_refits"] == 2 * G.SHUFFLE_PAIRS
+    assert out["refit"].ok and out["consistency"].ok, statuses(out)
+
+
+def test_a_frozen_round_model_fails_the_half_refit(small):
+    """The round kind: an honest round model trained once and returned by a
+    fit that ignores its inputs moves under neither refit."""
+    data, prep_b = small, G.prepare("round", small)
+    m0 = fit_round(_inputs(prep_b, "train"), _labels(prep_b))
+    preds = pd.concat([m0(_inputs(prep_b, sp)) for sp in ("val", "test")])
+    ids = sorted(set(prep_b.states["train"]["match_id"]))
+    frozen = G.Candidate("round", "frozen round", preds, predict=m0,
+                         fit=lambda x, labels: m0, train_match_ids=ids,
+                         train_end=B.train_end)
+    res, out = run(frozen, data, prep_b)
+    h = out["half_refit"]
+    assert res.verdict == "FAIL" and h.status == "FAIL", h.detail
+    assert h.numbers["moved_share"] == 0.0 and "whatever matches and outcomes" in h.detail
+    assert out["refit"].ok and out["consistency"].ok, statuses(out)
+    # The same learner fitted honestly passes: the round baseline known answer
+    # (test_the_baseline_as_a_candidate_fails_only_the_primary_test) does.
+
+
+def _drift_prior(prep, train_report, val_report, d_true, seed=11):
+    """A prior whose direction is right with probability 0.5 + d_true in every
+    era, reported as 0.5 +- train_report on train and 0.5 +- val_report
+    elsewhere: its calibration drifts between eras (review, E3)."""
+    idx = prep.index
+    rng = np.random.default_rng(seed)
+    won = (idx["winner"] == "Blue").to_numpy()
+    up = np.where(won, rng.random(len(idx)) < 0.5 + d_true,
+                  rng.random(len(idx)) < 0.5 - d_true)
+    report = np.where((idx["split"].astype(str) == "train").to_numpy(), train_report,
+                      val_report)
+    start = idx["started_at"].to_numpy()
+    return pd.DataFrame({"match_id": idx["match_id"].astype(str),
+                         "p": np.where(up, 0.5 + report, 0.5 - report),
+                         "fitted_through": start // WEEK * WEEK - 1})
+
+
+class _TablePlusPrior:
+    """B1-style table logit + w x prior logit; the prior itself at 0-0. No
+    in-match skill beyond the table."""
+
+    def __init__(self, t, w):
+        self.t, self.w = t, w
+
+    def __call__(self, x):
+        f = _blue_view(x)
+        pr = f["match_id"].map(dict(zip(x.matches["match_id"].astype(str),
+                                        x.matches["prior_blue"]))).to_numpy(float)
+        q = _sig(_logit(self.t.predict(*_score_args(f))) + self.w * _logit(pr))
+        q = np.where(f["round_no"].to_numpy() == 0, pr, q)
+        return f[["match_id", "round_no"]].assign(p=q)
+
+
+def _table_plus_prior(prep, path, w):
+    have = dict(zip(pd.read_csv(path)["match_id"].astype(str), pd.read_csv(path)["p"]))
+
+    def fit(x, labels):
+        f = _blue_view(x)
+        y = f["match_id"].map(dict(zip(labels["match_id"].astype(str), labels["y"]))
+                              ).to_numpy(float)
+        return _TablePlusPrior(bl.ScoreTable().fit(*_score_args(f), y), w)
+
+    m = fit(_inputs(prep, "train"), _labels(prep))
+    preds = [m(G.Inputs(i.rounds, i.events, i.matches.assign(
+        prior_blue=i.matches["match_id"].map(have)), i.states))
+        for i in (_inputs(prep, sp) for sp in ("val", "test"))]
+    return G.Candidate("match", f"B1 table + prior at weight {w}", pd.concat(preds),
+                       predict=m, fit=fit,
+                       train_match_ids=sorted(set(prep.states["train"]["match_id"])),
+                       train_end=B.train_end,
+                       prior={"table": str(path), "scheme": "time-forward"})
 
 
 def test_the_prior_at_weight_one_is_a_baseline_too(data, prep_a, prior_dir):
@@ -1880,48 +2030,10 @@ def test_the_prior_at_weight_one_is_a_baseline_too(data, prep_a, prior_dir):
     validation-era one calibrated (+-0.07) make the fitted-weight baseline
     shrink the validation prior's skill away, so B1 + the prior at weight 1,
     with no in-match skill, was credited with the prior's skill. Against the
-    weight-1 baseline it has none, and the primary rule must hold against both."""
-    idx = prep_a.index
-    rng = np.random.default_rng(11)
-    won = (idx["winner"] == "Blue").to_numpy()
-    d_true = 0.07
-    up = np.where(won, rng.random(len(idx)) < 0.5 + d_true,
-                  rng.random(len(idx)) < 0.5 - d_true)
-    report = np.where((idx["split"].astype(str) == "train").to_numpy(), 0.45, d_true)
-    start = idx["started_at"].to_numpy()
-    table = pd.DataFrame({"match_id": idx["match_id"].astype(str),
-                          "p": np.where(up, 0.5 + report, 0.5 - report),
-                          "fitted_through": start // WEEK * WEEK - 1})
-    path = write_prior(prior_dir, table)
-    have = dict(zip(table["match_id"], table["p"]))
-
-    class Offset:
-        def __init__(self, t):
-            self.t = t
-
-        def __call__(self, x):
-            f = _blue_view(x)
-            pr = f["match_id"].map(dict(zip(x.matches["match_id"].astype(str),
-                                            x.matches["prior_blue"]))).to_numpy(float)
-            q = _sig(_logit(self.t.predict(*_score_args(f))) + _logit(pr))
-            q = np.where(f["round_no"].to_numpy() == 0, pr, q)
-            return f[["match_id", "round_no"]].assign(p=q)
-
-    def fit(x, labels):
-        f = _blue_view(x)
-        y = f["match_id"].map(dict(zip(labels["match_id"].astype(str), labels["y"]))
-                              ).to_numpy(float)
-        return Offset(bl.ScoreTable().fit(*_score_args(f), y))
-
-    m = fit(_inputs(prep_a, "train"), _labels(prep_a))
-    preds = [m(G.Inputs(i.rounds, i.events, i.matches.assign(
-        prior_blue=i.matches["match_id"].map(have)), i.states))
-        for i in (_inputs(prep_a, sp) for sp in ("val", "test"))]
-    cand = G.Candidate("match", "B1 + prior at weight 1", pd.concat(preds), predict=m,
-                       fit=fit, train_match_ids=sorted(set(prep_a.states["train"]["match_id"])),
-                       train_end=B.train_end,
-                       prior={"table": str(path), "scheme": "time-forward"})
-    res, out = run(cand, data, prep_a)
+    weight-1 baseline it has none, and the primary rule must hold against
+    every baseline."""
+    path = write_prior(prior_dir, _drift_prior(prep_a, 0.45, 0.07, 0.07))
+    res, out = run(_table_plus_prior(prep_a, path, 1.0), data, prep_a)
     p = out["primary"]
     n = p.numbers
     assert p.status == "FAIL" and res.verdict == "FAIL", p.detail
@@ -1930,8 +2042,55 @@ def test_the_prior_at_weight_one_is_a_baseline_too(data, prep_a, prior_dir):
     assert n["gain_vs_fitted_weight"] > 2 * n["se_vs_fitted_weight"], n
     assert n["prior_baseline"]["prior_logit_coef"] < 0.5, "the train-era prior is shrunk"
     assert out["opening"].ok and out["declared"].ok, statuses(out)
-    assert "weight 1" in p.detail and "must hold against both" in p.detail
+    assert "weight 1" in p.detail and "must hold against all three" in p.detail
     assert "B1 + the declared prior (fitted weight)" in out["calibration"].detail
+
+
+@pytest.fixture(scope="module")
+def drift_world():
+    """More validation states (400 matches a day), so a small gain is many SE."""
+    d = synth(per_day={"train": 40, "val": 400, "test": 20})
+    return d, G.prepare("match", d)
+
+
+def test_a_hand_set_prior_weight_between_the_baselines_is_not_in_match_skill(
+        drift_world, prior_dir):
+    """Review: with the prior's calibration drifting between eras (train
+    +-0.45, validation +-0.15), the fitted weight (~0.07) and weight 1 miss the
+    validation-optimal weight on opposite sides, and a B1 table + the prior at
+    a hand-set weight 0.5, with no in-match skill, passed both (6.0 and 7.8
+    SE). The third baseline, B1 + the prior at the weight fitted on the
+    validation primary states themselves, leaves it nothing."""
+    data, prep = drift_world
+    path = write_prior(prior_dir, _drift_prior(prep, 0.45, 0.15, 0.07))
+    res, out = run(_table_plus_prior(prep, path, 0.5), data, prep)
+    p = out["primary"]
+    n = p.numbers
+    # Preconditions: the two older baselines alone would pass it.
+    assert n["gain_vs_fitted_weight"] > 2 * n["se_vs_fitted_weight"], n
+    assert n["gain_vs_weight_one"] > 2 * n["se_vs_weight_one"], n
+    assert n["prior_baseline"]["prior_logit_coef"] < 0.5 < 1.0
+    assert n["validation_prior_weight"] > n["prior_baseline"]["prior_logit_coef"], n
+    assert p.status == "FAIL" and res.verdict == "FAIL", p.detail
+    assert n["gain_vs_validation_weight"] <= 2 * n["se_vs_validation_weight"], n
+    assert "fails against the validation-fitted weight" in p.detail
+    assert np.isfinite(n["validation_prior_weight_all_states"])
+    assert all(out[k].ok for k in ("declared", "refit", "half_refit", "consistency",
+                                   "no_future", "antisymmetry")), statuses(out)
+
+
+def test_an_honest_model_with_a_prior_and_in_match_skill_passes_all_three(
+        data, prep_a, prior_dir):
+    """The other side: a model with real in-match skill (credits) on top of a
+    declared prior clears the primary rule against every baseline."""
+    path = write_prior(prior_dir, _prior_table(prep_a, np.random.default_rng(3), c=0.03))
+    res, out = run(_with_prior(prep_a, path), data, prep_a)
+    p = out["primary"]
+    n = p.numbers
+    assert p.status == "PASS", p.detail
+    for k in ("fitted_weight", "weight_one", "validation_weight"):
+        assert n[f"gain_vs_{k}"] > 2 * n[f"se_vs_{k}"], (k, n)
+    assert "must hold against all three" in p.detail and " fails against" not in p.detail
 
 
 def test_known_answer_shortcuts_are_refused_outside_smoke_runs(data, prep_a):
