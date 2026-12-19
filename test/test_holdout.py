@@ -750,22 +750,33 @@ def test_which_set_names_every_timestamp():
 
 # --- the scorer and its ledger -------------------------------------------
 
-def _bundle(db_path, path, **drop):
+def _bundle(db_path, path, p_blue=None, seed=0, role=None, columns=None,
+            norms_cutoff=None, prior_rate=0.5, roles=None, **drop):
+    """A fixture bundle. `p_blue` makes it say that probability for every
+    match (no weights, intercept logit(p_blue)); `seed` draws other random
+    weights; `role` marks it for a test that must tell two bundles apart;
+    `norms_cutoff`, `prior_rate` and `roles` give it its own fitted state."""
     from sklearn.linear_model import LogisticRegression
     from valwr.rating.normalize import build_norms
     from valwr.store import reference
     conn = holdout.open_development(db_path)
-    cols = fb.feature_names()[:4]
-    rng = np.random.default_rng(0)
+    cols = columns or fb.feature_names()[:4]
+    rng = np.random.default_rng(seed)
     lr = LogisticRegression(fit_intercept=False).fit(
         rng.normal(size=(60, len(cols))), rng.integers(0, 2, 60))
+    if p_blue is not None:
+        lr.coef_ = np.zeros_like(lr.coef_)
+        lr.intercept_ = np.array([np.log(p_blue / (1 - p_blue))])
     cutoff = normalize.parse_started_at(DEV[-1])
     b = {"estimators": {"logistic": lr}, "best": "logistic regression",
-         "columns": cols, "norms": build_norms(conn, cutoff),
-         "prior_rate": 0.5, "roles": reference.agent_roles(conn),
+         "columns": cols, "norms": build_norms(conn, norms_cutoff or cutoff),
+         "prior_rate": prior_rate,
+         "roles": reference.agent_roles(conn) if roles is None else roles,
          "norms_as_of": cutoff,
          "boundaries": {"train_end": cutoff, "val_end": cutoff,
                         "development_end": holdout.DEVELOPMENT_END}}
+    if role is not None:
+        b["test_role"] = role
     for k in drop:
         b.pop(k)
     joblib.dump(b, path)
@@ -1192,3 +1203,885 @@ def test_the_ledger_records_the_contamination_as_look_zero():
     second = looks[1]
     assert second["kind"] == "contamination" and second["n"] == 30523
     assert second["window"] == [holdout.DEVELOPMENT_END, None]
+
+
+# --- single-bundle mode, as it was before paired mode ----------------------
+
+SINGLE_LOOK_KEYS = {"look", "kind", "epoch", "look_id", "timestamp", "set",
+                    "n_candidates", "candidates_sha256", "window",
+                    "candidate_started_range", "n_frozen", "git_commit", "git_dirty",
+                    "model", "model_sha256", "norms_as_of", "note"}
+SINGLE_RESULT_KEYS = {"look", "kind", "epoch", "set", "n_eligible", "ids_sha256",
+                      "n_frozen", "dropped", "status", "min_coverage",
+                      "scored_started_min", "scored_started_max", "n", "n_days",
+                      "log_loss", "log_loss_se", "auc", "auc_se", "accuracy",
+                      "accuracy_se", "ece", "ece_se"}
+
+
+def test_single_bundle_mode_keeps_its_ledger_shape_and_output(populated, tmp_path, capsys):
+    """Paired mode added fields to paired looks only: a single-bundle look
+    writes exactly the keys it wrote before, scores one model, and prints no
+    verdict."""
+    rc, lines, _ = _score(populated, tmp_path)
+    assert rc == 0
+    look, result = lines
+    assert set(look) == SINGLE_LOOK_KEYS
+    assert set(result) == SINGLE_RESULT_KEYS
+    assert look["model_sha256"] is not None and look["model"] == "logistic regression"
+    out = capsys.readouterr().out
+    assert "CONFIRMED" not in out and "paired" not in out
+    assert f"  {len(CONFIRM):,} scored over" in out
+
+
+# --- paired mode -------------------------------------------------------------
+#
+# One invocation scores an incumbent and a candidate on the same matches, as
+# ONE ledgered look, and decides CONFIRMED / NOT CONFIRMED by a rule named on
+# the command line. Nothing per match is written or printed.
+
+# Nine days of three confirmation matches each (Red, Red, Blue), so the
+# scored matches span the 8 calendar days a 7-day moving block needs.
+WIDE = [(f"HOLD-w{day}-{k}", _iso(holdout.HOLDOUT_START + 3600 + day * 86400 + k * 600),
+         ("Red", "Red", "Blue")[k]) for day in range(9) for k in range(3)]
+
+
+@pytest.fixture
+def wide(db, tmp_path, monkeypatch):
+    _freeze(tmp_path / "wide.txt.gz", [w[0] for w in WIDE], monkeypatch)
+    for i, when in enumerate(DEV):
+        _ingest(db, f"dev{i}", when, winner="Blue" if i % 3 else "Red")
+    for mid, when, winner in WIDE:
+        _ingest(db, mid, when, winner=winner, seen=holdout.FREEZE_SEEN_AT - 100)
+    return db
+
+
+def _scorer():
+    return _load("score_holdout", ROOT / "tools" / "score_holdout.py")
+
+
+def _sha(path):
+    import hashlib
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def _pair(db_path, tmp_path, inc, cand, *extra, rule="gain-over-2se",
+          ledger="paired.jsonl", scorer=None, set_name="confirmation"):
+    """A paired look, pinning each file by its own sha256."""
+    scorer = scorer or _scorer()
+    path = tmp_path / ledger
+    argv = ["--set", set_name, "--incumbent", str(inc), "--candidate", str(cand),
+            "--incumbent-sha256", _sha(inc), "--candidate-sha256", _sha(cand),
+            "--database", str(db_path), "--ledger", str(path),
+            "--min-coverage", "0", "--draws", "20", *extra]
+    if rule:
+        argv += ["--confirm-rule", rule]
+    rc = scorer.main(argv)
+    return rc, holdout.read_ledger(path), scorer
+
+
+def _on_holdout(conn):
+    """True on the scorer's own connection, False on the rehearsal's
+    development connection: a fault planted for the look must not fire in
+    the pre-look rehearsal (which would turn it into a refusal)."""
+    return not isinstance(conn, holdout.GuardedConnection)
+
+
+def _deny_outcomes_until_a_look(monkeypatch, scorer):
+    """The scorer's own connection refuses every outcome column until a look
+    has been appended (the pattern of the single-mode test above)."""
+    state = {"looked": False}
+    real_connect, real_append = sqlite3.connect, holdout.append_look
+    OUTCOME = {"winner", "rounds_blue", "rounds_red", "won", "own_won", "correct",
+               "brier", "top_pick_hit", "settled_at"}
+
+    def connect(*a, **k):
+        conn = real_connect(*a, **k)
+        if isinstance(conn, holdout.GuardedConnection):
+            return conn
+        conn.set_authorizer(lambda act, t, col, db, src: sqlite3.SQLITE_DENY
+                            if act == sqlite3.SQLITE_READ and col in OUTCOME
+                            and not state["looked"] else sqlite3.SQLITE_OK)
+        return conn
+
+    def append_look(*a, **k):
+        state["looked"] = True
+        return real_append(*a, **k)
+
+    monkeypatch.setattr(scorer.sqlite3, "connect", connect)
+    monkeypatch.setattr(holdout, "append_look", append_look)
+    return state
+
+
+def test_a_paired_look_is_one_look_line_naming_both_bundles_written_first(
+        populated, tmp_path, monkeypatch):
+    """One invocation, one look line, before any outcome is readable: the
+    winner and every other outcome column are denied until the look is
+    appended. The line names both bundles (path, sha256, feature set), the
+    rule, the commit and dirty flag -- and leaves model_sha256 empty, so a
+    paired look is never the shipped-model look an epoch roll reads."""
+    inc = _bundle(populated, tmp_path / "inc.joblib", p_blue=0.5)
+    cand = _bundle(populated, tmp_path / "cand.joblib", p_blue=0.3)
+    scorer = _scorer()
+    state = _deny_outcomes_until_a_look(monkeypatch, scorer)
+    rc, lines, _ = _pair(populated, tmp_path, inc, cand, scorer=scorer)
+    assert rc == 0 and state["looked"]
+    assert [e["kind"] for e in lines] == ["look", "result"]
+    look, result = lines
+    assert look["look"] == result["look"] == 0
+    assert look["mode"] == "paired" and look["set"] == "confirmation"
+    for role, path in (("incumbent", inc), ("candidate", cand)):
+        assert look[role]["path"] == str(path.resolve())
+        assert look[role]["sha256"] == _sha(path)
+        assert look[role]["feature_set"] == "v1"
+        assert look[role]["n_columns"] == 4
+    assert look["incumbent"]["sha256"] != look["candidate"]["sha256"]
+    assert look["confirm_rule"] == "gain-over-2se" and look["confirm_se_multiple"] == 2.0
+    for k in ("git_commit", "git_dirty", "timestamp", "candidates_sha256", "n_frozen"):
+        assert k in look
+    assert look["model_sha256"] is None and "n_eligible" not in look
+    assert look["repeat_look"] is False
+    assert look["code_sha256"] == {rel: _sha(ROOT / rel) for rel in (
+        "tools/score_holdout.py", "tools/gate.py", "valwr/model/evaluate.py")}
+    assert result["mode"] == "paired" and result["status"] == "scored"
+
+    # A refused pair -- here a candidate that cannot prove where it was
+    # fitted -- reads no outcome and writes nothing, under the same deny.
+    state["looked"] = False
+    bare = _bundle(populated, tmp_path / "bare.joblib", boundaries=None)
+    rc, lines, _ = _pair(populated, tmp_path, inc, bare, ledger="refused.jsonl",
+                         scorer=scorer)
+    assert rc != 0 and lines == [] and not state["looked"]
+    assert not (tmp_path / "refused.jsonl").exists()
+
+
+def test_a_paired_look_that_crashes_is_still_one_ledgered_look(
+        populated, tmp_path, monkeypatch, capsys):
+    inc = _bundle(populated, tmp_path / "inc.joblib", p_blue=0.5)
+    cand = _bundle(populated, tmp_path / "cand.joblib", p_blue=0.3)
+    scorer = _scorer()
+    real, calls = scorer.paired_frame, []
+
+    def second_build_crashes(conn, *a, **k):
+        if _on_holdout(conn):
+            calls.append(1)
+            if len(calls) == 2:
+                raise ZeroDivisionError("division by zero")
+        return real(conn, *a, **k)
+
+    monkeypatch.setattr(scorer, "paired_frame", second_build_crashes)
+    with pytest.raises(ZeroDivisionError):
+        _pair(populated, tmp_path, inc, cand, scorer=scorer)
+    lines = holdout.read_ledger(tmp_path / "paired.jsonl")
+    assert [e["kind"] for e in lines] == ["look", "result"]
+    assert lines[1]["status"] == "error" and "ZeroDivisionError" in lines[1]["error"]
+    assert "NOT CONFIRMED" in capsys.readouterr().out
+    monkeypatch.setattr(scorer, "paired_frame", real)
+    # The crashed look counts as this set's paired look: a second one in the
+    # epoch is refused unless it says it is one.
+    rc, lines, _ = _pair(populated, tmp_path, inc, cand, scorer=scorer)
+    assert rc != 0 and len(lines) == 2
+    assert "--repeat-look" in capsys.readouterr().out
+    rc, lines, _ = _pair(populated, tmp_path, inc, cand, "--repeat-look", scorer=scorer)
+    assert rc == 0
+    assert [e["look"] for e in lines if e["kind"] == "look"] == [0, 1], (
+        "the crashed look counts: the next one is #1")
+    assert lines[0]["repeat_look"] is False and lines[2]["repeat_look"] is True
+
+
+def test_identical_bundles_give_exactly_zero_gain_and_are_not_confirmed(wide, tmp_path):
+    inc = _bundle(wide, tmp_path / "inc.joblib")
+    rc, lines, _ = _pair(wide, tmp_path, inc, inc)
+    assert rc == 0
+    r = lines[1]
+    assert r["paired"]["gain"] == 0.0
+    assert r["incumbent"] == r["candidate"]
+    assert r["n"] == len(WIDE) and r["dropped_from_pair"] == {
+        "scored by the incumbent only": 0, "scored by the candidate only": 0}
+    assert r["verdict"] == "NOT CONFIRMED" and r["verdict_reason"].startswith("contradicted")
+
+
+def test_a_planted_better_candidate_gains_with_the_right_sign(wide, tmp_path, capsys):
+    """Incumbent says 0.5 for every match; the candidate says 1/3 for Blue,
+    and Blue won one match in three. The gain is computable by hand, positive,
+    CONFIRMED (every day is alike, so both SEs are ~0); swapping the roles
+    negates it and is NOT CONFIRMED."""
+    coin = _bundle(wide, tmp_path / "coin.joblib", p_blue=0.5)
+    sharp = _bundle(wide, tmp_path / "sharp.joblib", p_blue=1 / 3)
+    y = np.array([w[2] == "Blue" for w in WIDE], dtype=float)
+    expected = float(np.mean(np.log(2) + y * np.log(1 / 3) + (1 - y) * np.log(2 / 3)))
+    assert expected > 0.05
+
+    scorer = _scorer()
+    scorer.MIN_REPORT_CELL = 1
+    rc, lines, _ = _pair(wide, tmp_path, coin, sharp, scorer=scorer)
+    assert rc == 0
+    r, p = lines[1], lines[1]["paired"]
+    assert p["gain"] == pytest.approx(expected, rel=1e-9)
+    assert r["candidate"]["log_loss"] < r["incumbent"]["log_loss"]
+    assert p["n_days"] == 9 and p["span_days"] == 9
+    assert p["se_day"] is not None and p["se_block"] is not None
+    assert len(p["per_day"]) == 9 and all(d["n"] == 3 for d in p["per_day"])
+    assert sum(d["n"] * d["gain"] for d in p["per_day"]) / r["n"] == pytest.approx(expected)
+    assert r["verdict"] == "CONFIRMED"
+    assert "CONFIRMED under gain-over-2se" in capsys.readouterr().out
+
+    rc, lines, _ = _pair(wide, tmp_path, sharp, coin, ledger="swapped.jsonl")
+    assert rc == 0
+    assert lines[1]["paired"]["gain"] == pytest.approx(-expected, rel=1e-9)
+    assert lines[1]["verdict"] == "NOT CONFIRMED"
+    assert lines[1]["verdict_reason"].startswith("contradicted")
+
+
+def test_a_window_too_short_for_the_block_se_is_not_confirmed(populated, tmp_path, capsys):
+    """The fixture's confirmation matches span 6 days, under the 8 a 7-day
+    moving block needs. The gain is positive and the day SE is zero, but the
+    rule needs both SEs: NOT CONFIRMED, and the tool says why."""
+    inc = _bundle(populated, tmp_path / "inc.joblib", p_blue=0.5)
+    cand = _bundle(populated, tmp_path / "cand.joblib", p_blue=0.3)
+    rc, lines, _ = _pair(populated, tmp_path, inc, cand)
+    assert rc == 0
+    p, r = lines[1]["paired"], lines[1]
+    assert p["gain"] > 0 and p["se_block"] is None and p["se_day"] is not None
+    assert p["se"] is None, "no combined SE the rule could not use"
+    assert p["span_days"] == len(CONFIRM)
+    assert r["verdict"] == "NOT CONFIRMED" and "7-day block" in r["verdict_reason"]
+    out = capsys.readouterr().out
+    assert f"span {len(CONFIRM)} calendar days" in out and "NOT CONFIRMED" in out
+
+
+def test_a_paired_look_scores_both_models_on_the_same_matches(wide, tmp_path, monkeypatch):
+    """A match one model kept and the other did not is dropped from the
+    comparison and counted; both models' metrics are on the shared matches.
+    And the two builds must agree on every shared match's target."""
+    inc = _bundle(wide, tmp_path / "inc.joblib", p_blue=0.5, role="incumbent")
+    cand = _bundle(wide, tmp_path / "cand.joblib", p_blue=1 / 3, role="candidate")
+    scorer = _scorer()
+    real = scorer.paired_frame
+
+    def candidate_loses_one(conn, matches, bundle, min_coverage, **k):
+        df, why = real(conn, matches, bundle, min_coverage, **k)
+        if bundle.get("test_role") == "candidate":
+            df = df.iloc[1:]
+        return df, why
+
+    monkeypatch.setattr(scorer, "paired_frame", candidate_loses_one)
+    rc, lines, _ = _pair(wide, tmp_path, inc, cand, scorer=scorer)
+    assert rc == 0
+    r = lines[1]
+    n = len(WIDE) - 1
+    assert r["kept"] == {"incumbent": len(WIDE), "candidate": n}
+    assert r["dropped_from_pair"] == {"scored by the incumbent only": 1,
+                                      "scored by the candidate only": 0}
+    assert r["n"] == r["incumbent"]["n"] == r["candidate"]["n"] == n
+    assert sum(d["n"] for d in r["paired"]["per_day"]) == n
+
+    def candidate_disagrees(conn, matches, bundle, min_coverage, **k):
+        df, why = real(conn, matches, bundle, min_coverage, **k)
+        if bundle.get("test_role") == "candidate" and _on_holdout(conn):
+            df = df.copy()
+            df.iloc[0, df.columns.get_loc("target")] = 1 - df["target"].iloc[0]
+        return df, why
+
+    monkeypatch.setattr(scorer, "paired_frame", candidate_disagrees)
+    with pytest.raises(ValueError, match="disagree"):
+        _pair(wide, tmp_path, inc, cand, ledger="clash.jsonl", scorer=scorer)
+    err = holdout.read_ledger(tmp_path / "clash.jsonl")[-1]
+    assert err["status"] == "error" and "1 of 27 shared" in err["error"]
+    assert "HOLD" not in err["error"], "an error message names no match"
+
+
+def test_a_paired_look_writes_and_prints_nothing_per_match(
+        populated, tmp_path, monkeypatch, capsys):
+    """Every per-match value of the run -- both models' probabilities and log
+    losses, and the gains -- is recorded as it is computed, then looked for in
+    the ledger and the output: none may appear. No file is written but the
+    ledger (and its lock), anywhere a Python write would go, in the scratch
+    tree, the working directory or reports/. The fixture has ONE match per
+    day, so an unwithheld per-day gain would be a per-match value."""
+    import builtins
+    import io
+    import json
+    import os
+
+    from valwr.model import evaluate, serving
+    inc = _bundle(populated, tmp_path / "inc.joblib", seed=0)
+    cand = _bundle(populated, tmp_path / "cand.joblib", seed=1)
+    ledger = tmp_path / "paired.jsonl"
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    seen = []
+    real_probs = serving.probabilities
+
+    def probabilities(bundle, frame):
+        # The fixture's features barely move from match to match, so a real
+        # model's per-match values would all round to their mean. Spread them
+        # out (distinct and far apart per model) so a leak cannot hide.
+        real_probs(bundle, frame)
+        if frame["started_at"].min() < holdout.DEVELOPMENT_END:
+            return real_probs(bundle, frame)          # the pre-look rehearsal
+        n = len(frame)
+        # Irrational offsets: no value has a short repr ("0.31") that would
+        # turn up inside an unrelated aggregate.
+        p = (np.linspace(0.2, 0.8, n) + np.pi / 1e4 if not seen
+             else np.linspace(0.74, 0.31, n) + np.e / 1e4)
+        seen.append((frame["target"].to_numpy(float), p))
+        return p
+
+    writes = []
+    real_open, real_io_open, real_os_open = builtins.open, io.open, os.open
+
+    def _mode(args, kwargs):
+        return kwargs.get("mode", args[0] if args else "r")
+
+    def opener(real):
+        def wrapped(file, *args, **kwargs):
+            if isinstance(file, (str, os.PathLike)) and set(str(_mode(args, kwargs))) & set("wax+"):
+                writes.append(pathlib.Path(file).resolve())
+            return real(file, *args, **kwargs)
+        return wrapped
+
+    def os_open(path, flags, *a, **k):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT):
+            writes.append(pathlib.Path(path).resolve())
+        return real_os_open(path, flags, *a, **k)
+
+    def tree(*roots):
+        return {str(p): (p.stat().st_size, p.stat().st_mtime_ns)
+                for r in roots for p in r.rglob("*") if p.is_file()}
+
+    before = tree(tmp_path, ROOT / "reports")
+    scorer = _scorer()
+    with monkeypatch.context() as mp:
+        mp.setattr(serving, "probabilities", probabilities)
+        mp.setattr(builtins, "open", opener(real_open))
+        mp.setattr(io, "open", opener(real_io_open))
+        mp.setattr(os, "open", os_open)
+        rc = scorer.main(["--set", "confirmation", "--incumbent", str(inc),
+                          "--candidate", str(cand), "--incumbent-sha256", _sha(inc),
+                          "--candidate-sha256", _sha(cand), "--database", str(populated),
+                          "--ledger", str(ledger), "--min-coverage", "0", "--draws", "20",
+                          "--confirm-rule", "gain-over-2se"])
+    assert rc == 0
+    out = capsys.readouterr().out
+
+    assert {w for w in writes} <= {ledger.resolve(), pathlib.Path(str(ledger) + ".lock").resolve()}
+    after = tree(tmp_path, ROOT / "reports")
+    changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
+    assert changed == {str(ledger)}, changed
+
+    (y, p_i), (_, p_c) = seen
+    n = len(y)
+    assert n == len(CONFIRM)
+    ll_i, ll_c = evaluate.per_match_log_loss(y, p_i), evaluate.per_match_log_loss(y, p_c)
+    per_match = np.concatenate([p_i, p_c, ll_i, ll_c, ll_i - ll_c])
+    assert len(set(np.round(per_match, 9))) == len(per_match), (
+        "precondition: every per-match value is distinct, so a leak shows")
+
+    floats = []
+
+    def walk(x):
+        if isinstance(x, bool):
+            return
+        if isinstance(x, float):
+            floats.append(x)
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            assert not (len(x) >= n and all(isinstance(v, float) for v in x)), (
+                "a list of numbers as long as the scored matches")
+            for v in x:
+                walk(v)
+
+    text = ledger.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        walk(json.loads(line))
+    leaked = [v for v in per_match if any(abs(v - f) < 1e-12 for f in floats)]
+    assert not leaked, f"{len(leaked)} per-match values in the ledger"
+    for v in per_match:
+        for s in (repr(float(v)), f"{v:.6f}", f"{v:+.5f}"):
+            assert s not in out, f"a per-match value printed: {s}"
+    assert "HOLD" not in text and "HOLD" not in out, "no match id is written or printed"
+    assert "withheld" in out
+
+
+# Bundle defects that pass every check on the bundle's own fields and would
+# crash only once matches are built and scored: the pre-look rehearsal on
+# development matches turns each into a refusal.
+DEFECTS = {
+    "candidate without roles": lambda b: b.pop("roles"),
+    "candidate without prior_rate": lambda b: b.pop("prior_rate"),
+    "candidate norms not a Norms": lambda b: b.__setitem__("norms", {}),
+    "candidate one column more than fitted": lambda b: b.__setitem__(
+        "columns", b["columns"] + [fb.feature_names()[5]]),
+    "candidate estimator unfitted": lambda b: b["estimators"].__setitem__(
+        "logistic", __import__("sklearn.linear_model", fromlist=["x"]).LogisticRegression()),
+}
+
+
+@pytest.mark.parametrize("case", [
+    "incumbent only", "candidate only", "with --bundle", "live set",
+    "no confirm rule", "rule without a pair", "incumbent unbounded",
+    "candidate unbounded", "candidate fitted past the development end",
+    "candidate column not built", "candidate not servable",
+    "no incumbent sha256", "no candidate sha256", "shas swapped",
+    "candidate sha256 wrong", "sha256 without a pair", "repeat-look without a pair",
+    *DEFECTS,
+])
+def test_a_refused_paired_invocation_reads_and_records_nothing(
+        populated, tmp_path, case, capsys):
+    import joblib
+    good = _bundle(populated, tmp_path / "good.joblib")
+    other = _bundle(populated, tmp_path / "other.joblib", seed=3)
+    bare = _bundle(populated, tmp_path / "bare.joblib", boundaries=None)
+    late = joblib.load(good)
+    late["norms_as_of"] = holdout.DEVELOPMENT_END + 1
+    joblib.dump(late, tmp_path / "late.joblib")
+    odd = _bundle(populated, tmp_path / "odd.joblib",
+                  columns=fb.feature_names()[:3] + ["d_not_a_feature"])
+    mute = joblib.load(good)
+    mute["best"] = "gradient boosting"           # holds no gbm to serve it with
+    joblib.dump(mute, tmp_path / "mute.joblib")
+    bad = joblib.load(good)
+    if case in DEFECTS:
+        DEFECTS[case](bad)
+    joblib.dump(bad, tmp_path / "bad.joblib")
+    ledger = tmp_path / "refused.jsonl"
+    base = ["--database", str(populated), "--ledger", str(ledger), "--min-coverage", "0",
+            "--draws", "20"]
+    rule = ["--confirm-rule", "gain-over-2se"]
+
+    def pinned(inc, cand, *rest):
+        return ["--set", "confirmation", "--incumbent", str(inc), "--candidate", str(cand),
+                "--incumbent-sha256", _sha(inc), "--candidate-sha256", _sha(cand),
+                *rest, *rule]
+
+    argv = {
+        "incumbent only": ["--set", "confirmation", "--incumbent", str(good),
+                           "--incumbent-sha256", _sha(good), *rule],
+        "candidate only": ["--set", "confirmation", "--candidate", str(good),
+                           "--candidate-sha256", _sha(good), *rule],
+        "with --bundle": pinned(good, other, "--bundle", str(good)),
+        "live set": ["--set", "live", *pinned(good, other)[2:]],
+        "no confirm rule": pinned(good, other)[:-2],
+        "rule without a pair": ["--set", "confirmation", "--bundle", str(good), *rule],
+        "incumbent unbounded": pinned(bare, good),
+        "candidate unbounded": pinned(good, bare),
+        "candidate fitted past the development end": pinned(good, tmp_path / "late.joblib"),
+        "candidate column not built": pinned(good, odd),
+        "candidate not servable": pinned(good, tmp_path / "mute.joblib"),
+        "no incumbent sha256": [a for a in pinned(good, other)
+                                if a not in ("--incumbent-sha256", _sha(good))],
+        "no candidate sha256": [a for a in pinned(good, other)
+                                if a not in ("--candidate-sha256", _sha(other))],
+        "shas swapped": ["--set", "confirmation", "--incumbent", str(good),
+                         "--candidate", str(other), "--incumbent-sha256", _sha(other),
+                         "--candidate-sha256", _sha(good), *rule],
+        "candidate sha256 wrong": ["--set", "confirmation", "--incumbent", str(good),
+                                   "--candidate", str(other), "--incumbent-sha256",
+                                   _sha(good), "--candidate-sha256", "0" * 64, *rule],
+        "sha256 without a pair": ["--set", "confirmation", "--bundle", str(good),
+                                  "--incumbent-sha256", _sha(good)],
+        "repeat-look without a pair": ["--set", "confirmation", "--bundle", str(good),
+                                       "--repeat-look"],
+        **{d: pinned(good, tmp_path / "bad.joblib") for d in DEFECTS},
+    }[case]
+    assert _scorer().main([*argv, *base]) != 0
+    assert not ledger.exists(), "a refusal is not a look"
+    out = capsys.readouterr().out
+    assert "refused:" in out and "nothing was recorded" in out
+    why = {"incumbent only": "needs both --incumbent and --candidate",
+           "candidate only": "needs both --incumbent and --candidate",
+           "with --bundle": "--bundle is single-bundle mode",
+           "live set": "it has no bundles to pair",
+           "no confirm rule": "needs --confirm-rule",
+           "rule without a pair": "belong to a paired look",
+           "incumbent unbounded": "the incumbent bundle: the bundle does not record",
+           "candidate unbounded": "the candidate bundle: the bundle does not record",
+           "candidate fitted past the development end":
+               "the candidate bundle: the bundle was fitted past",
+           "candidate column not built": "are not built by build_match",
+           "candidate not servable": "does not hold what serving needs",
+           "no incumbent sha256": "needs --incumbent-sha256",
+           "no candidate sha256": "--candidate-sha256, so neither",
+           "shas swapped": "the incumbent bundle: its sha256 is",
+           "candidate sha256 wrong": "the candidate bundle: its sha256 is",
+           "sha256 without a pair": "belong to a paired look",
+           "repeat-look without a pair": "belong to a paired look"}.get(case)
+    if case in DEFECTS:
+        assert "rehearsal" in out and "No holdout outcome" in out
+    else:
+        assert why in out, out
+        assert "rehearsal" not in out, "refused by its own check, before the rehearsal"
+
+
+def test_a_paired_look_is_refused_if_the_gate_cannot_be_loaded(
+        populated, tmp_path, monkeypatch, capsys):
+    """The paired SEs come from tools/gate.py; it is loaded before the look
+    line, so failing to load it is a refusal, not a spent look."""
+    inc = _bundle(populated, tmp_path / "inc.joblib")
+    scorer = _scorer()
+
+    def broken():
+        raise ImportError("no gate")
+
+    monkeypatch.setattr(scorer, "_gate", broken)
+    rc, lines, _ = _pair(populated, tmp_path, inc, inc, scorer=scorer)
+    assert rc != 0 and lines == []
+    out = capsys.readouterr().out
+    assert "tools/gate.py" in out and "cannot be loaded" in out and "rehearsal" not in out
+    assert not (tmp_path / "paired.jsonl").exists()
+
+
+# --- the review's findings: what each guard is for -------------------------
+
+@pytest.mark.parametrize("se_day, se_block", [(0.001, 0.002), (0.002, 0.001)])
+def test_the_rule_uses_the_larger_se_and_twice_it(se_day, se_block):
+    """gain-over-2se with SEs 0.001 and 0.002 (either way round): only a gain
+    above 2 x 0.002 = 0.004 is CONFIRMED. A gain between 2 x the smaller and
+    2 x the larger, or between 1 x and 2 x the larger, or below 1 x, is
+    positive but NOT CONFIRMED: directionally consistent."""
+    judge = _scorer().judge
+    for gain in (0.0041, 0.01):
+        assert judge("gain-over-2se", gain, se_day, se_block)[0] == "CONFIRMED", gain
+    for gain in (0.003, 0.0025, 0.004, 0.0015, 1e-6):
+        verdict, why = judge("gain-over-2se", gain, se_day, se_block)
+        assert verdict == "NOT CONFIRMED", gain
+        assert why.startswith("directionally consistent"), (gain, why)
+        assert "0.00400" in why, why
+    for gain in (0.0, -0.003):
+        verdict, why = judge("gain-over-2se", gain, se_day, se_block)
+        assert verdict == "NOT CONFIRMED" and why.startswith("contradicted")
+    for a, b in ((float("nan"), se_block), (se_day, float("nan"))):
+        verdict, why = judge("gain-over-2se", 1.0, a, b)
+        assert verdict == "NOT CONFIRMED" and "not computable" in why
+
+
+def _frame_and_p(db_path, bundle_path, ids, state_from=None):
+    """Independently of the scorer: build the matches with a bundle's (or
+    `state_from`'s) norms, prior and roles, and apply its logistic weights by
+    hand. Returns (frame, P(blue))."""
+    b = joblib.load(bundle_path)
+    s = joblib.load(state_from) if state_from else b
+    conn = sqlite3.connect(schema.uri(db_path), uri=True)
+    conn.row_factory = sqlite3.Row
+    marks = ",".join("?" * len(ids))
+    matches = conn.execute(f"SELECT * FROM matches WHERE match_id IN ({marks}) "
+                           "ORDER BY started_at, match_id", ids).fetchall()
+    rows = fb.build_rows(conn, matches, s["norms"], s["prior_rate"], s["roles"],
+                         min_coverage=0, verbose=False, cache={})
+    conn.close()
+    frame = fb.to_frame(rows).sort_values(["started_at", "match_id"]).reset_index(drop=True)
+    lr = b["estimators"]["logistic"]
+    z = frame[b["columns"]].to_numpy(float) @ lr.coef_[0] + lr.intercept_[0]
+    return frame, 1 / (1 + np.exp(-z))
+
+
+def test_each_bundle_is_built_with_its_own_state_and_scored_on_its_own_frame(
+        wide, tmp_path):
+    """Two bundles with different norms, prior and roles, both using every
+    base column with random weights. The gain is computed here by hand --
+    each bundle's frame built with its own state, its weights applied to its
+    own frame -- and must equal the scorer's. Building both frames with the
+    incumbent's state, or scoring the candidate on the incumbent's frame,
+    gives a different number (checked as a precondition)."""
+    from valwr.model import evaluate
+    cols = fb.feature_names()
+    inc = _bundle(wide, tmp_path / "inc.joblib", seed=4, columns=cols)
+    cand = _bundle(wide, tmp_path / "cand.joblib", seed=5, columns=cols,
+                   norms_cutoff=normalize.parse_started_at(DEV[12]), prior_rate=0.62,
+                   roles={"Jett": "Controller"})
+    ids = [w[0] for w in WIDE]
+    f_i, p_i = _frame_and_p(wide, inc, ids)
+    f_c, p_c = _frame_and_p(wide, cand, ids)
+    _, p_c_on_inc_frame = _frame_and_p(wide, cand, ids, state_from=inc)
+    assert list(f_i["match_id"]) == list(f_c["match_id"]) and set(f_i["match_id"]) == set(ids)
+    y = f_i["target"].to_numpy(int)
+    assert np.all(y == f_c["target"].to_numpy(int))
+    expected = float(np.mean(evaluate.per_match_log_loss(y, p_i)
+                             - evaluate.per_match_log_loss(y, p_c)))
+    wrong = float(np.mean(evaluate.per_match_log_loss(y, p_i)
+                          - evaluate.per_match_log_loss(y, p_c_on_inc_frame)))
+    assert np.std(p_i) > 0 and np.std(p_c) > 0, "precondition: predictions vary"
+    assert abs(expected - wrong) > 1e-6, (
+        "precondition: the candidate's state changes its frame, so the "
+        "incumbent's state or frame would give another gain")
+
+    # Built in chunks of 10 (three per build, sharing one cache), against the
+    # unchunked builds above: chunking must not change a feature.
+    scorer = _scorer()
+    scorer.PROGRESS_CHUNK = 10
+    rc, lines, _ = _pair(wide, tmp_path, inc, cand, scorer=scorer)
+    assert rc == 0
+    assert lines[1]["n"] == len(WIDE)
+    assert lines[1]["paired"]["gain"] == pytest.approx(expected, rel=1e-9, abs=1e-12)
+    assert lines[1]["incumbent"]["log_loss"] == pytest.approx(
+        float(np.mean(evaluate.per_match_log_loss(y, p_i))), rel=1e-9)
+    assert lines[1]["candidate"]["log_loss"] == pytest.approx(
+        float(np.mean(evaluate.per_match_log_loss(y, p_c))), rel=1e-9)
+
+
+def test_the_scored_bundle_is_the_one_whose_bytes_were_hashed(wide, tmp_path, monkeypatch):
+    """The file is read once: its bytes are hashed against the given sha256
+    and loaded from those same bytes. Here the bytes read are the incumbent's
+    (so its sha256 is the one given) while the path on disk holds another
+    model: the look must score the bytes that were hashed -- an exact zero
+    gain against the incumbent -- not whatever the path holds."""
+    inc = _bundle(wide, tmp_path / "inc.joblib", p_blue=0.5)
+    cand = _bundle(wide, tmp_path / "cand.joblib", p_blue=0.3)
+    hashed = inc.read_bytes()
+    real_read = pathlib.Path.read_bytes
+
+    def read_bytes(self):
+        return hashed if self.resolve() == cand.resolve() else real_read(self)
+
+    scorer = _scorer()
+    path = tmp_path / "paired.jsonl"
+    monkeypatch.setattr(pathlib.Path, "read_bytes", read_bytes)
+    rc = scorer.main(["--set", "confirmation", "--incumbent", str(inc),
+                      "--candidate", str(cand), "--incumbent-sha256", _sha(inc),
+                      "--candidate-sha256", _sha(inc), "--database", str(wide),
+                      "--ledger", str(path), "--min-coverage", "0", "--draws", "20",
+                      "--confirm-rule", "gain-over-2se"])
+    monkeypatch.undo()
+    assert rc == 0
+    look, result = holdout.read_ledger(path)
+    assert look["candidate"]["sha256"] == _sha(inc)
+    assert result["paired"]["gain"] == 0.0
+
+
+def test_an_interrupted_paired_look_still_gets_its_result_line(
+        populated, tmp_path, monkeypatch):
+    """Ctrl-C (or a kill that raises) after the look line: the look is
+    closed with an error result, and the interrupt propagates."""
+    inc = _bundle(populated, tmp_path / "inc.joblib", p_blue=0.5)
+    cand = _bundle(populated, tmp_path / "cand.joblib", p_blue=0.3)
+    scorer = _scorer()
+    real = scorer.paired_frame
+
+    def interrupted(conn, *a, **k):
+        if _on_holdout(conn):
+            raise KeyboardInterrupt
+        return real(conn, *a, **k)
+
+    monkeypatch.setattr(scorer, "paired_frame", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _pair(populated, tmp_path, inc, cand, scorer=scorer)
+    lines = holdout.read_ledger(tmp_path / "paired.jsonl")
+    assert [e["kind"] for e in lines] == ["look", "result"]
+    assert lines[1]["status"] == "error" and "KeyboardInterrupt" in lines[1]["error"]
+
+
+def test_the_two_builds_print_progress_counts_only(wide, tmp_path, capsys):
+    """A long build prints how far it has got -- counts, nothing else -- so a
+    silent run is not mistaken for a hang. The rehearsal prints nothing."""
+    inc = _bundle(wide, tmp_path / "inc.joblib", p_blue=0.5)
+    cand = _bundle(wide, tmp_path / "cand.joblib", p_blue=0.3)
+    scorer = _scorer()
+    scorer.PROGRESS_CHUNK = 10
+    rc, lines, _ = _pair(wide, tmp_path, inc, cand, scorer=scorer)
+    assert rc == 0
+    out = capsys.readouterr().out
+    n = len(WIDE)
+    for role in ("incumbent", "candidate"):
+        for k in (10, 20, n):
+            assert f"  {role}: {k}/{n} built" in out
+    assert out.index("  incumbent: 10/") < out.index("  candidate: 10/")
+    assert f"/{len(DEV)} built" not in out, "the rehearsal prints nothing"
+    assert out.index(f"  candidate: {n}/{n} built") < out.index("look #0")
+
+
+def test_one_short_day_withholds_every_days_gain(wide, tmp_path, monkeypatch, capsys):
+    """Days of 3 matches are shown when the cell minimum is 2 -- unless one
+    day holds a single match: then EVERY day's gain is withheld, because the
+    short day's would follow from the overall mean and the others."""
+    inc = _bundle(wide, tmp_path / "inc.joblib", seed=0)
+    cand = _bundle(wide, tmp_path / "cand.joblib", seed=1)
+    scorer = _scorer()
+    scorer.MIN_REPORT_CELL = 2
+    rc, lines, _ = _pair(wide, tmp_path, inc, cand, scorer=scorer)
+    assert rc == 0 and all(d["gain"] is not None for d in lines[1]["paired"]["per_day"])
+    capsys.readouterr()
+
+    real = scorer.paired_frame
+
+    def last_day_keeps_one(conn, *a, **k):
+        df, why = real(conn, *a, **k)
+        return (df.iloc[:-2] if _on_holdout(conn) else df), why
+
+    monkeypatch.setattr(scorer, "paired_frame", last_day_keeps_one)
+    rc, lines, _ = _pair(wide, tmp_path, inc, cand, scorer=scorer, ledger="short.jsonl")
+    assert rc == 0
+    days = lines[1]["paired"]["per_day"]
+    assert [d["n"] for d in days] == [3] * 8 + [1]
+    assert all(d["gain"] is None for d in days)
+    out = capsys.readouterr().out
+    assert "gain per day withheld" in out
+
+
+def test_a_failure_in_the_descriptive_metrics_keeps_the_decided_verdict(
+        wide, tmp_path, monkeypatch, capsys):
+    """The verdict and gain are decided before the per-model metrics; if
+    those fail after the look, the look is still scored, with its verdict
+    and a note -- not an error."""
+    inc = _bundle(wide, tmp_path / "inc.joblib", p_blue=0.5)
+    cand = _bundle(wide, tmp_path / "cand.joblib", p_blue=1 / 3)
+    scorer = _scorer()
+    state = _deny_outcomes_until_a_look(monkeypatch, scorer)
+    real = scorer.metrics
+
+    def metrics(*a, **k):
+        if state["looked"]:
+            raise RuntimeError("metrics broke")
+        return real(*a, **k)
+
+    monkeypatch.setattr(scorer, "metrics", metrics)
+    rc, lines, _ = _pair(wide, tmp_path, inc, cand, scorer=scorer)
+    assert rc == 0
+    r = lines[1]
+    assert r["status"] == "scored" and r["verdict"] == "CONFIRMED"
+    assert r["paired"]["gain"] > 0
+    assert r["extras_error"] == "RuntimeError: metrics broke"
+    out = capsys.readouterr().out
+    assert "descriptive metrics failed" in out and "CONFIRMED under" in out
+
+
+def _prospective(monkeypatch):
+    monkeypatch.setattr(holdout, "PROSPECTIVE_END", holdout.PROSPECTIVE_START + 10 * 86400)
+    monkeypatch.setattr(holdout, "MIN_PROSPECTIVE", 1)
+
+
+def test_both_builds_read_one_snapshot_even_on_the_prospective_set(
+        populated, tmp_path, monkeypatch):
+    """The crawler commits a match into every player's history between the
+    incumbent's build and the candidate's. Both builds read the snapshot
+    BEGIN opened before the first read, so two identical bundles still give
+    an exact zero gain -- though a fresh read would have seen the new match."""
+    _prospective(monkeypatch)
+    inc = _bundle(populated, tmp_path / "inc.joblib", seed=2, columns=fb.feature_names())
+    scorer = _scorer()
+    real, frames = scorer.paired_frame, []
+
+    def crawler_commits_between_builds(conn, matches, *a, **k):
+        df, why = real(conn, matches, *a, **k)
+        if _on_holdout(conn):
+            frames.append((df, matches))
+            if len(frames) == 1:
+                _ingest(populated, "crawled-meanwhile",
+                        _iso(holdout.PROSPECTIVE_START - 600), winner="Blue")
+        return df, why
+
+    monkeypatch.setattr(scorer, "paired_frame", crawler_commits_between_builds)
+    rc, lines, _ = _pair(populated, tmp_path, inc, inc, set_name="prospective",
+                         scorer=scorer)
+    assert rc == 0 and lines[1]["status"] == "scored", lines
+    assert lines[1]["paired"]["gain"] == 0.0
+    (f_i, matches), (f_c, _) = frames
+    assert f_i.equals(f_c)
+    fresh = sqlite3.connect(schema.uri(populated), uri=True)
+    fresh.row_factory = sqlite3.Row
+    f_now, _ = real(fresh, matches, joblib.load(inc), 0)
+    fresh.close()
+    assert not f_now.reset_index(drop=True).equals(f_i.reset_index(drop=True)), (
+        "precondition: the match committed meanwhile changes the features")
+
+
+def test_a_paired_look_without_a_snapshot_is_refused(
+        populated, tmp_path, monkeypatch, capsys):
+    """If the scorer's connection holds no transaction before the look (the
+    BEGIN did not take), the two builds could read different states: refused,
+    and nothing recorded. And score_paired itself refuses a connection with
+    no snapshot."""
+    _prospective(monkeypatch)
+    inc = _bundle(populated, tmp_path / "inc.joblib")
+    scorer = _scorer()
+
+    class NoBegin(sqlite3.Connection):
+        def execute(self, sql, *a, **k):
+            if sql.strip().upper() == "BEGIN":
+                return self.cursor()
+            return super().execute(sql, *a, **k)
+
+    real_connect = sqlite3.connect
+
+    def connect(*a, **k):
+        k.setdefault("factory", NoBegin)      # the rehearsal's own factory is kept
+        return real_connect(*a, **k)
+
+    monkeypatch.setattr(scorer.sqlite3, "connect", connect)
+    rc, lines, _ = _pair(populated, tmp_path, inc, inc, set_name="prospective",
+                         scorer=scorer)
+    assert rc != 0 and lines == []
+    out = capsys.readouterr().out
+    assert "holds no snapshot" in out and "rehearsal" not in out
+    monkeypatch.undo()
+
+    conn = sqlite3.connect(schema.uri(populated), uri=True)
+    with pytest.raises(AssertionError, match="snapshot"):
+        scorer.score_paired(conn, "prospective", {}, 0, 20, "gain-over-2se")
+    conn.close()
+
+
+def test_probabilities_of_the_wrong_shape_are_refused_in_the_rehearsal(
+        populated, tmp_path, monkeypatch, capsys):
+    """A model that returns one probability per row but as a column (n x 1)
+    would broadcast against the targets into an n x n table of losses; the
+    shape check catches it in the rehearsal, before any look."""
+    from valwr.model import serving
+    inc = _bundle(populated, tmp_path / "inc.joblib")
+    real = serving.probabilities
+    monkeypatch.setattr(serving, "probabilities",
+                        lambda b, f: real(b, f).reshape(-1, 1))
+    rc, lines, _ = _pair(populated, tmp_path, inc, inc)
+    assert rc != 0 and lines == []
+    out = capsys.readouterr().out
+    assert "rehearsal" in out and "probabilities for" in out
+
+
+@pytest.mark.parametrize("failures, rc_expected", [(2, 0), (3, 2)])
+def test_a_result_line_that_will_not_write_is_retried_then_reported(
+        wide, tmp_path, monkeypatch, capsys, failures, rc_expected):
+    """append_result failing (a lock timeout, a full disk) is retried; if
+    every try fails the verdict is still printed, with a plain statement
+    that the result line is missing."""
+    inc = _bundle(wide, tmp_path / "inc.joblib", p_blue=0.5)
+    cand = _bundle(wide, tmp_path / "cand.joblib", p_blue=1 / 3)
+    scorer = _scorer()
+    scorer.RESULT_WAIT = 0.0
+    real, tries = holdout.append_result, []
+
+    def flaky(*a, **k):
+        tries.append(1)
+        if len(tries) <= failures:
+            raise TimeoutError("ledger lock busy")
+        return real(*a, **k)
+
+    monkeypatch.setattr(holdout, "append_result", flaky)
+    rc, lines, _ = _pair(wide, tmp_path, inc, cand, scorer=scorer)
+    out = capsys.readouterr().out
+    assert rc == rc_expected
+    assert "CONFIRMED under gain-over-2se" in out
+    if rc_expected == 0:
+        assert [e["kind"] for e in lines] == ["look", "result"]
+        assert lines[1]["verdict"] == "CONFIRMED"
+    else:
+        assert [e["kind"] for e in lines] == ["look"]
+        assert "RESULT LINE IS MISSING" in out and "look #0" in out
+
+
+def test_the_rehearsal_works_when_the_latest_development_matches_share_one_day(
+        wide, tmp_path):
+    """On the real database the latest 50 development matches fall within a
+    day or so. The rehearsal must still pass a good pair there (one or two
+    days: no block SE, maybe no day SE), or every real paired look would be
+    refused."""
+    day = holdout.DEVELOPMENT_END - 86400 + 60
+    for k in range(55):
+        _ingest(wide, f"late-dev{k}", _iso(day + k * 600), winner="Blue" if k % 3 else "Red")
+    inc = _bundle(wide, tmp_path / "inc.joblib", seed=0)
+    cand = _bundle(wide, tmp_path / "cand.joblib", seed=1)
+    rc, lines, _ = _pair(wide, tmp_path, inc, cand)
+    assert rc == 0 and [e["kind"] for e in lines] == ["look", "result"]
+    assert lines[1]["status"] == "scored"

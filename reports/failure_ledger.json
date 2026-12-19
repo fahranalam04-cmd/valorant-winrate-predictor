@@ -687,7 +687,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "exception path no longer ledgered (tools/score_holdout.py): guard went red [1 failed in 7.10s]"
+   "mutation": "exception path no longer ledgered (tools/score_holdout.py): guard went red [1 failed in 3.38s]"
   },
   {
    "id": "H8",
@@ -697,7 +697,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "configured-database ledger check removed (tools/score_holdout.py): guard went red [1 failed, 501 warnings in 7.38s]"
+   "mutation": "configured-database ledger check removed (tools/score_holdout.py): guard went red [1 failed, 501 warnings in 3.61s]"
   },
   {
    "id": "G1",
@@ -747,7 +747,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "dropped frozen ids no longer counted (tools/score_holdout.py): guard went red [1 failed in 6.89s]"
+   "mutation": "dropped frozen ids no longer counted (tools/score_holdout.py): guard went red [1 failed in 3.17s]"
   },
   {
    "id": "H10",
@@ -918,7 +918,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "unexplained drops no longer counted (tools/score_holdout.py): guard went red [1 failed in 6.95s]"
+   "mutation": "unexplained drops no longer counted (tools/score_holdout.py): guard went red [1 failed in 3.21s]"
   },
   {
    "id": "L2",
@@ -999,7 +999,7 @@
    "status": "guarded",
    "enforcement": "pytest",
    "mutation_verified": true,
-   "mutation": "eligibility (the winner column) read before the look line (tools/score_holdout.py): guard went red [1 failed in 6.83s]"
+   "mutation": "eligibility (the winner column) read before the look line (tools/score_holdout.py): guard went red [1 failed in 3.24s]"
   },
   {
    "id": "S4",
@@ -1665,6 +1665,345 @@
    "enforcement": "pytest",
    "mutation_verified": false,
    "uncovered": "No guard is possible inside the gate. For the two real candidates, MA-2 and MB-2, it is covered only by the tests that block open, pickle.load and read_parquet during fit (IM2a, IM2b). Any other candidate relies on its builder's honesty."
+  },
+  {
+   "id": "PS1",
+   "what": "The holdout scorer could not compare two bundles at all. A paired look must score incumbent and candidate on the same matches, with the gain's sign right, in one look line that names both bundles and the deciding code, written before any outcome is read. Single-bundle lines keep their shape.",
+   "evidence": "tools/score_holdout.py (paired mode: pair, gain, look line)",
+   "guard": "test/test_holdout.py::test_a_paired_look_scores_both_models_on_the_same_matches",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM1": {
+     "ok": true,
+     "note": "pair taken on the union, not the intersection (tools/score_holdout.py): guard went red [1 failed in 4.31s]"
+    },
+    "PM2": {
+     "ok": true,
+     "note": "incumbent frame not cut to the shared matches (tools/score_holdout.py): guard went red [1 failed in 4.23s]"
+    },
+    "PM3": {
+     "ok": true,
+     "note": "target/start-time agreement on shared matches not checked (tools/score_holdout.py): guard went red [1 failed in 8.90s]"
+    },
+    "PM4": {
+     "ok": true,
+     "note": "paired gain computed candidate minus incumbent (tools/score_holdout.py): guard went red [1 failed in 6.18s]"
+    },
+    "PM7": {
+     "ok": true,
+     "note": "look line names the incumbent twice (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 4.49s]"
+    },
+    "PM18": {
+     "ok": true,
+     "note": "a paired-only key leaks into single-bundle look lines (tools/score_holdout.py): guard went red [1 failed, 21 warnings in 3.34s]"
+    },
+    "PM37": {
+     "ok": true,
+     "note": "look line does not record the deciding code's sha256 (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 4.43s]"
+    },
+    "S3p": {
+     "ok": true,
+     "note": "(existing S3) eligibility read before the look line, paired guard (tools/score_holdout.py): guard went red [1 failed in 3.24s]"
+    }
+   },
+   "mutation": "8 of 8 mutations went red (PM1, PM2, PM3, PM4, PM7, PM18, PM37, S3p)"
+  },
+  {
+   "id": "PS2",
+   "what": "A paired invocation that should be refused (no fitted boundaries, columns build_match does not compute, no pre-named confirm rule, a bundle that cannot serve its own model, an unloadable gate) has to be refused before the look. The refusal tests would otherwise be masked by the rehearsal.",
+   "evidence": "tools/score_holdout.py::main (pre-look refusals)",
+   "guard": "test/test_holdout.py::test_a_refused_paired_invocation_reads_and_records_nothing",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM8": {
+     "ok": true,
+     "note": "candidate bundle's fitted-boundary check skipped (tools/score_holdout.py): guard went red [1 failed, 7 passed, 42 warnings in 21.18s]"
+    },
+    "PM9": {
+     "ok": true,
+     "note": "bundle columns build_match does not compute accepted (scored as 0.0) (tools/score_holdout.py): guard went red [1 failed, 9 passed, 42 warnings in 50.94s]"
+    },
+    "PM10": {
+     "ok": true,
+     "note": "paired look without a pre-named confirm rule (tools/score_holdout.py): guard went red [1 failed, 4 passed in 26.64s]"
+    },
+    "PM15": {
+     "ok": true,
+     "note": "a bundle that cannot serve its own model accepted before the look (tools/score_holdout.py): guard went red [1 failed, 10 passed in 55.38s]"
+    },
+    "PM16": {
+     "ok": true,
+     "note": "tools/gate.py first loaded after the look line (tools/score_holdout.py): guard went red [1 failed in 7.78s]"
+    }
+   },
+   "mutation": "5 of 5 mutations went red (PM8, PM9, PM10, PM15, PM16)"
+  },
+  {
+   "id": "PS3",
+   "what": "Defective bundles (missing roles or prior_rate, wrong norms type, an extra column, an unfitted estimator) passed every pre-look check, then crashed after the look line, spending a single-use look. A pre-look rehearsal on development matches now runs the whole scoring first (independent review).",
+   "evidence": "tools/score_holdout.py::rehearse",
+   "guard": "test/test_holdout.py::test_a_refused_paired_invocation_reads_and_records_nothing",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM23": {
+     "ok": true,
+     "note": "no pre-look rehearsal: a bundle that crashes the scoring spends the look (tools/score_holdout.py): guard went red [1 failed, 17 passed in 89.20s (0:01:29)]"
+    },
+    "PM35": {
+     "ok": true,
+     "note": "probabilities of the wrong shape accepted (tools/score_holdout.py): guard went red [1 failed in 7.58s]"
+    }
+   },
+   "mutation": "2 of 2 mutations went red (PM23, PM35)"
+  },
+  {
+   "id": "PS4",
+   "what": "Nothing pinned which file is the incumbent and which the candidate, and the recorded hash might not describe the object scored. Both sha256 flags are now required, and each bundle is loaded from the very bytes that were hashed (independent review).",
+   "evidence": "tools/score_holdout.py (load_pinned, --incumbent-sha256/--candidate-sha256)",
+   "guard": "test/test_holdout.py::test_a_refused_paired_invocation_reads_and_records_nothing",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM24": {
+     "ok": true,
+     "note": "bundle files not pinned by sha256 (a swap goes through) (tools/score_holdout.py): guard went red [1 failed, 13 passed, 42 warnings in 68.80s (0:01:08)]"
+    },
+    "PM25": {
+     "ok": true,
+     "note": "bundle loaded from the path again, not from the bytes that were hashed (tools/score_holdout.py): guard went red [1 failed in 10.80s]"
+    },
+    "PM26": {
+     "ok": true,
+     "note": "look line's sha256 re-read from the path, not the scored bytes' (tools/score_holdout.py): guard went red [1 failed in 11.18s]"
+    },
+    "PM40": {
+     "ok": true,
+     "note": "missing sha256 flags not refused for what they are (tools/score_holdout.py): guard went red [1 failed, 11 passed in 67.44s (0:01:07)]"
+    }
+   },
+   "mutation": "4 of 4 mutations went red (PM24, PM25, PM26, PM40)"
+  },
+  {
+   "id": "PS5",
+   "what": "Ctrl-C left a look with no result line, and the 10-15 minute run printed nothing. A BaseException handler now writes the result line, and the builds print progress counts only (the rehearsal stays silent) (independent review).",
+   "evidence": "tools/score_holdout.py::main (BaseException), build progress",
+   "guard": "test/test_holdout.py::test_an_interrupted_paired_look_still_gets_its_result_line",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM27": {
+     "ok": true,
+     "note": "an interrupt (Ctrl-C) after the look leaves no result line (tools/score_holdout.py): guard went red [1 failed in 7.86s]"
+    },
+    "PM28": {
+     "ok": true,
+     "note": "no progress counts during the builds (tools/score_holdout.py): guard went red [1 failed in 11.14s]"
+    },
+    "PM29": {
+     "ok": true,
+     "note": "the rehearsal prints progress (it should print nothing) (tools/score_holdout.py): guard went red [1 failed in 10.74s]"
+    }
+   },
+   "mutation": "3 of 3 mutations went red (PM27, PM28, PM29)"
+  },
+  {
+   "id": "PS6",
+   "what": "Decision-rule mutants survived the tests: the smaller of the two SEs, no 2x multiple, gain equal to 2 SE confirming, the day SE alone when the block SE is not computable, both frames built with the incumbent's state, the candidate scored on the incumbent's frame (independent review).",
+   "evidence": "tools/score_holdout.py::judge, score_paired",
+   "guard": "test/test_holdout.py::test_the_rule_uses_the_larger_se_and_twice_it",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM5": {
+     "ok": true,
+     "note": "confirm rule accepts gain equal to 2 SE (zero gain, zero SE confirms) (tools/score_holdout.py): guard went red [1 failed in 10.65s]"
+    },
+    "PM6": {
+     "ok": true,
+     "note": "confirm rule judged on the day SE alone when the block SE is not computable (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 8.14s]"
+    },
+    "PM17": {
+     "ok": true,
+     "note": "ledger's combined SE falls back to the day SE alone (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 8.35s]"
+    },
+    "PM19": {
+     "ok": true,
+     "note": "the rule uses the smaller of the two SEs (tools/score_holdout.py): guard went red [1 failed in 2.18s]"
+    },
+    "PM20": {
+     "ok": true,
+     "note": "the rule ignores the 2x multiple (1 SE confirms) (tools/score_holdout.py): guard went red [1 failed in 2.21s]"
+    },
+    "PM20z": {
+     "ok": true,
+     "note": "the rule ignores the SE altogether (any positive gain confirms) (tools/score_holdout.py): guard went red [1 failed in 2.22s]"
+    },
+    "PM21": {
+     "ok": true,
+     "note": "both frames built with the incumbent's norms, prior and roles (tools/score_holdout.py): guard went red [1 failed in 8.79s]"
+    },
+    "PM22": {
+     "ok": true,
+     "note": "the candidate scored on the incumbent's feature frame (tools/score_holdout.py): guard went red [1 failed in 9.10s]"
+    }
+   },
+   "mutation": "8 of 8 mutations went red (PM5, PM6, PM17, PM19, PM20, PM20z, PM21, PM22)"
+  },
+  {
+   "id": "PS7",
+   "what": "A failure in the descriptive metrics, computed after the verdict, discarded a decided verdict (independent review).",
+   "evidence": "tools/score_holdout.py (extras_error)",
+   "guard": "test/test_holdout.py::test_a_failure_in_the_descriptive_metrics_keeps_the_decided_verdict",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM31": {
+     "ok": true,
+     "note": "a failure in the descriptive metrics turns a decided look into an error (tools/score_holdout.py): guard went red [1 failed in 6.23s]"
+    }
+   },
+   "mutation": "1 of 1 mutations went red (PM31)"
+  },
+  {
+   "id": "PS8",
+   "what": "The two builds read one snapshot only by accident. A transaction is now opened before the first read and required by the paired path (independent review).",
+   "evidence": "tools/score_holdout.py (BEGIN, in_transaction)",
+   "guard": "test/test_holdout.py::test_both_builds_read_one_snapshot_even_on_the_prospective_set",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM32": {
+     "ok": true,
+     "note": "no snapshot opened before the first read (tools/score_holdout.py): guard went red [1 failed in 3.13s]"
+    },
+    "PM33": {
+     "ok": true,
+     "note": "paired look proceeds with no snapshot held (tools/score_holdout.py): guard went red [1 failed in 4.20s]"
+    },
+    "PM34": {
+     "ok": true,
+     "note": "score_paired runs on a connection with no snapshot (tools/score_holdout.py): guard went red [1 failed in 3.26s]"
+    }
+   },
+   "mutation": "3 of 3 mutations went red (PM32, PM33, PM34)"
+  },
+  {
+   "id": "PS9",
+   "what": "A withheld day's gain could be recovered by subtraction, and nothing stopped per-match values being reported. One short day now withholds every day's gain, and no per-match gain or probability is written, printed or ledgered. The injected leaks (PM12-PM14) are insert-style mutations, also verified (independent review).",
+   "evidence": "tools/score_holdout.py::per_day, MIN_REPORT_CELL",
+   "guard": "test/test_holdout.py::test_a_paired_look_writes_and_prints_nothing_per_match",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM11": {
+     "ok": true,
+     "note": "per-day gain over too few matches (one match = a per-match value) reported (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 4.48s]"
+    },
+    "PM12": {
+     "ok": true,
+     "note": "per-match gains written to a file (injected) (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 4.43s]"
+    },
+    "PM13": {
+     "ok": true,
+     "note": "per-match probabilities printed (injected) (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 4.53s]"
+    },
+    "PM14": {
+     "ok": true,
+     "note": "per-match gains written into the ledger result line (injected) (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 4.57s]"
+    },
+    "PM30": {
+     "ok": true,
+     "note": "only the short day withheld (recoverable by subtraction) (tools/score_holdout.py): guard went red [1 failed in 9.00s]"
+    }
+   },
+   "mutation": "5 of 5 mutations went red (PM11, PM12, PM13, PM14, PM30)"
+  },
+  {
+   "id": "PS10",
+   "what": "An accidental second paired look in the epoch, a result line that would not write, and a crash after the look are each still one ledgered look: --repeat-look is required, result writes are retried and then reported with the verdict printed, and the exception path is ledgered (independent review).",
+   "evidence": "tools/score_holdout.py (--repeat-look, append_result_retrying)",
+   "guard": "test/test_holdout.py::test_a_paired_look_that_crashes_is_still_one_ledgered_look",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PM36": {
+     "ok": true,
+     "note": "a second paired look in the epoch without --repeat-look (tools/score_holdout.py): guard went red [1 failed, 42 warnings in 5.62s]"
+    },
+    "PM38": {
+     "ok": true,
+     "note": "a result line that fails to write is not retried (tools/score_holdout.py): guard went red [1 failed in 6.15s]"
+    },
+    "PM39": {
+     "ok": true,
+     "note": "a result line that will not write crashes without printing the verdict (tools/score_holdout.py): guard went red [1 failed in 6.26s]"
+    },
+    "H7p": {
+     "ok": true,
+     "note": "(existing H7) exception path no longer ledgered, paired guard (tools/score_holdout.py): guard went red [1 failed in 4.26s]"
+    }
+   },
+   "mutation": "4 of 4 mutations went red (PM36, PM38, PM39, H7p)"
+  },
+  {
+   "id": "LV1",
+   "what": "Live features sent tier 0 and account level 0 for never-seen players, values training never sends for a ranked player: +0.0020 +/- 0.0010 log loss on validation (no-fetch replay), about +0.009 with four or five unknown slots. The lobby fallback now sends the rounded mean (half up) of known, ranked donors in the roster, own team first. It is on by default.",
+   "evidence": "valwr/live/predict.py::lobby_fallback, LOBBY_FALLBACK; docs/LIVE-SKEW.md",
+   "guard": "test/test_live_fallback.py::test_the_live_roster_fills_never_seen_players_from_the_lobby",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "LV1a": {
+     "ok": true,
+     "note": "the lobby fallback is off by default (valwr/live/predict.py): guard went red [1 failed in 2.27s]"
+    },
+    "LV1b": {
+     "ok": true,
+     "note": "the live roster no longer fills never-seen players (valwr/live/predict.py): guard went red [1 failed in 1.05s]"
+    },
+    "LV1c": {
+     "ok": true,
+     "note": "unranked players (tier 0) used as donors (valwr/live/predict.py): guard went red [1 failed in 0.95s]"
+    },
+    "LV1d": {
+     "ok": true,
+     "note": "banker's rounding of the donors' mean (valwr/live/predict.py): guard went red [1 failed in 0.95s]"
+    }
+   },
+   "mutation": "4 of 4 mutations went red (LV1a, LV1b, LV1c, LV1d)"
+  },
+  {
+   "id": "LV2",
+   "what": "Retracted: 'the live path costs 0.005 log loss, five times the rank model's edge'. It came from a 2,000-match sample whose block SE was 0.0053 (about one SE from zero), including 223 matches with coverage below 5, replayed unfaithfully. Corrected (docs/LIVE-SKEW.md): +0.0020 +/- 0.0010 on all 32,649 coverage-5+ validation matches with no fetch landing, bracketed by +0.0002 when every fetch lands.",
+   "evidence": "docs/LIVE-SKEW.md ('The earlier \"0.005\" was large partly by chance')",
+   "guard": "test/test_review_guards.py::test_the_retracted_live_cost_figure_is_kept_corrected",
+   "status": "retracted-claim",
+   "enforcement": "pytest",
+   "mutation_verified": false
+  },
+  {
+   "id": "LV3",
+   "what": "tools/backtest_live.py always loaded the shipped model, whatever was being assessed. --model is now required.",
+   "evidence": "tools/backtest_live.py::main",
+   "guard": "test/test_review_guards.py::test_the_live_replay_has_no_default_model",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "backtest_live defaults to the shipped model again (tools/backtest_live.py): guard went red [1 failed in 2.14s]"
   }
  ]
 }

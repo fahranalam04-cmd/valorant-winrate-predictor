@@ -343,7 +343,26 @@ a read-only connection that cannot return a holdout row. The scorer,
 outcomes (serving code opens the database unrestricted too, below, but never
 fits or scores a model), and it writes a ledger line to `reports/holdout_ledger.jsonl` before it reads any
 outcome, then a result line -- including for a look that finds nothing or
-crashes. Code outside that boundary still exists: the dashboard and its live
+crashes. Its paired mode (`--incumbent`, `--candidate`, their required
+`--incumbent-sha256` and `--candidate-sha256`, `--confirm-rule`) compares two
+bundles in one look. Before the look line it checks each file against its
+sha256 and loads the bundle from the bytes it hashed. It then rehearses the
+whole comparison on 50 development matches, so a bundle that would crash the
+scoring is refused rather than spending the look. A second paired look at the
+same set in an epoch needs `--repeat-look`. The single look line names both
+bundles, the rule and the sha256 of the deciding code. Both builds read one
+database snapshot. Each bundle builds its own features, and both are scored on the
+matches both kept. The result holds each model's metrics on those matches and
+the paired per-match log-loss gain (incumbent minus candidate). The gain's
+day-cluster and 7-day moving-block standard errors come from `tools/gate.py`'s
+own `paired_decision`. The tool prints CONFIRMED or NOT CONFIRMED by the rule
+named on the command line. `gain-over-2se` confirms only when both standard
+errors are computable and the gain exceeds twice the larger of them. A window
+under 8 calendar days cannot be confirmed by it. Paired mode writes and
+prints aggregates only, never a per-match value. If any day has fewer than 30
+matches, every day's gain is withheld, since one hidden day could be recovered
+by subtraction from the others. Code outside that boundary
+still exists: the dashboard and its live
 review read every recorded prediction, by design, and the in-match extraction
 (`valwr/inmatch/`) stores every match, holdouts included, with a development
 flag that its loader uses to refuse the rest. Two looks are recorded as

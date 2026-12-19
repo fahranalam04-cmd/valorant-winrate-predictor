@@ -158,7 +158,8 @@ def test_every_registered_mutation_anchor_occurs_exactly_once():
     """tools/mutate_ledger.py proves a guard by removing its fix. An anchor
     that no longer matches proves nothing, and used to surface only when
     someone next ran the tool. Every anchor must occur exactly once in its
-    file, and every mutation must name a ledger entry."""
+    file, and every mutation must name a ledger entry (itself, or the entry
+    it is grouped under in MEMBERS, whose guard must exist)."""
     spec = importlib.util.spec_from_file_location("mutate_ledger",
                                                   ROOT / "tools" / "mutate_ledger.py")
     mut = importlib.util.module_from_spec(spec)
@@ -166,6 +167,15 @@ def test_every_registered_mutation_anchor_occurs_exactly_once():
     ids = {f["id"] for f in json.loads((ROOT / "reports" / "failure_ledger.json")
                                        .read_text(encoding="utf-8"))["failures"]}
     bad = []
+    for fid, (entry, guard) in mut.MEMBERS.items():
+        if fid not in mut.MUTATIONS:
+            bad.append(f"{fid}: grouped under {entry} but not a registered mutation")
+        if entry not in ids:
+            bad.append(f"{fid}: grouped under {entry}, which is not a ledger entry")
+        path, _, name = guard.partition("::")
+        if not (ROOT / path).is_file() or f"def {name}(" not in (ROOT / path).read_text(
+                encoding="utf-8"):
+            bad.append(f"{fid}: guard {guard} does not exist")
     for fid, (rel, old, _new, _what) in mut.MUTATIONS.items():
         path = ROOT / rel
         if not path.is_file():
@@ -174,6 +184,50 @@ def test_every_registered_mutation_anchor_occurs_exactly_once():
         n = path.read_text(encoding="utf-8").count(old)   # newlines normalised
         if n != 1:
             bad.append(f"{fid}: anchor found {n} times in {rel}")
-        if fid not in ids:
+        if fid not in ids and fid not in mut.MEMBERS:
             bad.append(f"{fid}: no ledger entry")
     assert not bad, "\n".join(bad)
+
+
+# --- LV3: the live replay assesses the model it is told to ------------------
+
+def test_the_live_replay_has_no_default_model(capsys):
+    """tools/backtest_live.py used to load the shipped model whatever was
+    being assessed. --model is required: with no arguments it stops at the
+    parser, naming --model, before reading any model or database."""
+    import pytest
+    spec = importlib.util.spec_from_file_location(
+        "backtest_live_review", ROOT / "tools" / "backtest_live.py")
+    bt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bt)
+    with pytest.raises(SystemExit) as e:
+        bt.main([])
+    assert e.value.code == 2
+    assert "--model" in capsys.readouterr().err
+
+
+# --- LV2: the retracted live-cost claim stays corrected ---------------------
+
+def test_the_retracted_live_cost_figure_is_kept_corrected():
+    """The claim that the live path costs 0.005 log loss, "five times the rank
+    model's edge", came from 2,000 matches (block SE 0.0053) and an
+    unfaithful replay. docs/LIVE-SKEW.md keeps the correction."""
+    doc = re.sub(r"\s+", " ", (ROOT / "docs" / "LIVE-SKEW.md").read_text(encoding="utf-8"))
+    assert 'The earlier "0.005" was large partly by chance.' in doc
+    assert "block-bootstrap SE is 0.0053" in doc
+    assert "On all 32,649 coverage-≥5 matches the same path costs +0.0020." in doc
+
+
+# --- LV1: the lobby fallback ships on --------------------------------------
+
+def test_the_live_path_fills_never_seen_players_by_default(tmp_path):
+    """The live call passes no fallback argument, so what ships is
+    LOBBY_FALLBACK's default. It was switched on after the validation replay
+    (docs/LIVE-SKEW.md); the other tests set it explicitly either way."""
+    spec = importlib.util.spec_from_file_location(
+        "live_fallback_tests", pathlib.Path(__file__).with_name("test_live_fallback.py"))
+    lf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lf)
+    conn, ts, ids = lf._target_lobby(tmp_path)
+    rows = {x["puuid"]: x for x in lf.LP._roster_rows(lf._live(ids), conn, ts)}
+    assert rows["b3"]["tier"] == 12 and rows["r2"]["tier"] == 21
