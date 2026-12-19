@@ -569,3 +569,26 @@ live path is within one SE of zero, and is not part of the decision.
   uncommitted tree (digest `9f438102…`, checkpoint without `fit`/`db` keys),
   before `candidates.py`, `build.py` and `temporal.py` were committed at
   18:10. Git cannot show exactly what that code was.
+
+## Result (2026-12-18, look #2, run at commit 24e80b1)
+
+Recorded after the look; nothing above this line was changed afterwards.
+
+**CONFIRMED under `gain-over-2se`.** Paired log-loss gain (incumbent minus
+candidate) **+0.00104**, day-cluster SE 0.00028 over 11 days, 7-day block SE
+0.00011; the gain exceeds 2 x 0.00028 = 0.00055. 28,670 of the 29,952
+confirmation matches were scored by both models (1,282 had fewer than five
+players with history).
+
+| | incumbent (`v1`) | rank (`v1+rank`) |
+|---|---|---|
+| log loss | 0.6902 ± 0.0010 | 0.6892 ± 0.0010 |
+| AUC | 0.5459 ± 0.0048 | 0.5534 ± 0.0044 |
+| accuracy | 52.97% ± 0.44 | 53.82% ± 0.33 |
+| ECE | 0.0167 ± 0.0041 | 0.0127 ± 0.0029 |
+
+The gain was positive on 8 of 11 days. Limits, as pre-registered: 11 days is
+fewer than the 21 the gate requires, so both SEs are rough; these are
+training-path features; and this is confirmation, not the headline, which
+remains the prospective set. The confirmation set is now spent for this epoch.
+Full output: `D:/valwr/models-epoch1/holdout-look/paired_confirmation.out`.
