@@ -93,10 +93,11 @@ from your side, as a lean:
 | within 5 points | Slight lean your way / their way |
 | beyond that | Leans your way / their way |
 
-Nothing says "favoured". The model is calibrated but modest: across its
-10,316 test matches the lowest tenth of its calls averaged 40% for Blue and the
-highest tenth 60%, they meant what they said -- when it rated a side at 60%,
-that side won 59.5% -- and it picked the winner 53.8% of the time. So under
+Nothing says "favoured". The model is calibrated but modest: across the
+38,256 matches of its test slice the lowest tenth of its calls averaged 39% for
+Blue and the highest tenth 61%, and they roughly meant what they said. When it
+rated a side at 61%, that side won 59%. On the locked confirmation set (28,670
+matches over 11 days) it picked the winner 53.8% of the time. So under
 the verdict is what a number like this has meant:
 
 - **What the same call meant in testing** -- how often the side it leaned to
@@ -376,18 +377,21 @@ that inference is right 99.8% of the time when it shows a group, and finds
 about half of the real groups — so **no marker means "not established", not
 "solo"**.
 
-**The prediction** is the shipped logistic regression over 52 differences
-between the teams. How it was chosen, and every other model tried, is in
+**The prediction** is the shipped logistic regression over 55 differences
+between the teams (feature set `v1+rank`, promoted on 2026-12-19 after it was
+confirmed on the locked holdout). How it was chosen, and every other model tried, is in
 [MODEL-CHOICE.md](MODEL-CHOICE.md).
 
 ---
 
 ## What the numbers can and cannot tell you
 
-- **The odds are modest because the games are close.** 53.8% accuracy on
-  10,316 held-out matches is a real edge over rank, which scores 50.4%, and it
-  holds on matches where both teams' ranks are equal. It is not a forecast to
-  bet on.
+- **The odds are modest because the games are close.** On the locked
+  confirmation set (28,670 matches) it scored 53.8% accuracy, AUC 0.5534 and log
+  loss 0.6892. The same model without the rank features scored 53.0%, 0.5459
+  and 0.6902. On its 38,256-match test slice, average rank alone scores 50.3%.
+  That is a real edge, and the gain from the rank features is small: it sits
+  near the ceiling that matchmaking leaves. It is not a forecast to bet on.
 - **The score picks the best player on a team 28.8% of the time**, against 20%
   by chance, on the newest 3,000 test-period teams. A real edge, not a reliable one — the page footer says the same.
 - **The list order and the number are answering different questions.** The

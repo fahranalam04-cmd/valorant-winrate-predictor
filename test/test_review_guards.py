@@ -1,9 +1,10 @@
 """Guards for review findings that the main test files do not pin down.
 
 Each test here is the ledger guard of one entry in reports/failure_ledger.json
-(P6, IG2a, IG5, IG8) and is mutation-checked by tools/mutate_ledger.py. They
-live in their own file so the gate's and the features' test files stay with
-the agents that own them. Synthetic data only.
+(P6, IG2a, IG5, IG8, ..., PR3, PR6) and is mutation-checked by
+tools/mutate_ledger.py. They live in their own file so the gate's and the
+features' test files stay with the agents that own them. Synthetic data, or
+committed docs and reports; never the database.
 """
 
 from __future__ import annotations
@@ -231,3 +232,60 @@ def test_the_live_path_fills_never_seen_players_by_default(tmp_path):
     conn, ts, ids = lf._target_lobby(tmp_path)
     rows = {x["puuid"]: x for x in lf.LP._roster_rows(lf._live(ids), conn, ts)}
     assert rows["b3"]["tier"] == 12 and rows["r2"]["tier"] == 21
+
+
+# --- PR3: a stale test-set size is caught after the test set is swapped -----
+
+def test_an_explicit_stale_size_is_caught_after_the_test_set_grows(tmp_path, monkeypatch):
+    """The audit's 10% window around the current test-set size applies only
+    to the loose wordings. The ones that cannot mean a subset are flagged
+    whatever the new size, so a test set that grew from about 10,000 to 38,256
+    matches does not hide an old "10,316-match test set"."""
+    spec = importlib.util.spec_from_file_location("audit_review", ROOT / "tools" / "audit.py")
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "docs").mkdir()
+    row = {"name": "logistic regression", "n": 38_256, "auc": 0.5590,
+           "accuracy": 0.5419, "log_loss": 0.68779, "ece": 0.00845}
+    (tmp_path / "reports" / "results.json").write_text(json.dumps(
+        {"n_train": 66_999, "n_val": 32_587, "n_test": 38_256,
+         "shipped": "logistic regression", "results": [row]}), "utf-8")
+    sentences = ["Scored on the 10,316-match test set.",
+                 "The held-out test set of **10,316 matches** stays untouched.",
+                 "Calibration on 10,316 matches is flat.",
+                 "Held-out test set: 10,316 matches."]
+    (tmp_path / "docs" / "A.md").write_text("\n\n".join(sentences) + "\n", "utf-8")
+    monkeypatch.setattr(audit, "ROOT", tmp_path)
+    rep = audit.Report()
+    audit.check_figures(rep)
+    flagged = {int(p.split(": ")[0].rsplit(":", 1)[1]) for p in rep.problems
+               if "10,316" in p}
+    assert flagged == {1, 3, 5, 7}, rep.problems
+
+
+# --- PR6: the retracted pre-match accuracy expectation stays corrected ------
+
+def test_the_retracted_accuracy_expectation_is_kept_corrected():
+    """Early on the owner was told 55-60% pre-match accuracy was plausible.
+    The measured ceiling is 54-55%, and the rank model CONFIRMED on the locked
+    confirmation set (holdout look 2) scored 53.8%. The ledger keeps that
+    result, and no doc claims a 55-60% accuracy."""
+    rows = [json.loads(x) for x in (ROOT / "reports" / "holdout_ledger.jsonl")
+            .read_text(encoding="utf-8").splitlines() if x.strip()]
+    look = [r for r in rows if r.get("kind") == "look" and r.get("look") == 2][-1]
+    result = [r for r in rows if r.get("kind") == "result" and r.get("look") == 2][-1]
+    assert look["candidate"]["sha256"].startswith("93bbf320")
+    assert result["verdict"] == "CONFIRMED"
+    acc = result["candidate"]["accuracy"]
+    assert f"{acc * 100:.1f}" == "53.8" and acc < 0.55
+    claim = re.compile(r"\b5[5-9](?:\.\d)?\s*%?\s*(?:-|–|to)\s*60\s*%")
+    for doc in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]:
+        text = doc.read_text(encoding="utf-8")
+        if doc.name == "FAILURES.md":
+            # The ledger's own entry must quote the claim to retract it. Only
+            # that entry's rows are exempt; the rest of the file is not.
+            text = "\n".join(x for x in text.splitlines()
+                             if not x.startswith("| PR6 | retracted-claim |"))
+        hits = claim.findall(text)
+        assert not hits, f"{doc.name} claims {hits}"

@@ -607,7 +607,7 @@
    "evidence": "tools/audit.py; docs/MODEL-CHOICE.md; capability tested by test/test_audit_claims.py::test_the_audit_catches_a_stale_test_set_size_in_every_wording",
    "guard": "tools/audit.py::check_figures",
    "status": "FIRING",
-   "firing": "Stale headline figures remain in docs/DASHBOARD.md, docs/MODEL-CHOICE.md and docs/MODELING.md (test size 10,316, AUC 0.560/0.508, accuracy and rank baseline 50.4%) until the next retrain regenerates them.",
+   "firing": "check_figures raises four lines now: docs/MODEL-CHOICE.md:194 (AUC 0.560, with PR-AUC 0.562 and base rate 0.507, the previous model's figures; no single current replacement, since the promoted model scores 0.559 on test and 0.5534 on the confirmation set), and docs/INMATCH.md:610, :835 and :915 (161,374 / 8,289 / 4,000). The three INMATCH lines are not stale: they are the in-match eligible count, the inner-val match count and a block size, which the 'of N matches' wording misreads as a pre-match test-set size; a retrain will not clear them, only a rewording or a narrower audit pattern. Stale but invisible to check_figures (because a stale report still holds the figure, or because it is not prose): the README equal-rank, calibration and importance sections and their PNGs (now labelled as the previous model's), reports/metrics.json and the MODEL-CHOICE tables generated from it (10,063 test matches), the sandbox benchmark and the site/ exports.",
    "enforcement": "manual audit",
    "mutation_verified": false
   },
@@ -2004,6 +2004,107 @@
    "enforcement": "pytest",
    "mutation_verified": true,
    "mutation": "backtest_live defaults to the shipped model again (tools/backtest_live.py): guard went red [1 failed in 2.14s]"
+  },
+  {
+   "id": "PR1",
+   "what": "There was no sanctioned way to promote a model: replacing models/model.joblib meant copying a file by hand, with nothing tying the bytes to the holdout look that confirmed them. tools/promote_model.py now refuses unless the source's sha256 is the one given, the holdout ledger has a CONFIRMED result for a look that scored that sha256, the gate ledger has a PASS for it, and the live path can serve it (every bundle column is one build_match emits for its feature set; the live path and serving read a missing column as 0.0 without a word). It backs up the current model and manifest and never overwrites a backup that holds other bytes.",
+   "evidence": "tools/promote_model.py (promote, holdout_evidence, check_servable, back_up); test/test_promote.py; the rank model (sha256 93bbf320...) installed through it on 2026-12-19",
+   "guard": "test/test_promote.py::test_refuses_bytes_other_than_the_confirmed_sha",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PR1a": {
+     "ok": true,
+     "note": "the source's sha256 taken on trust (tools/promote_model.py): guard went red [1 failed in 6.38s]"
+    },
+    "PR1b": {
+     "ok": true,
+     "note": "any holdout result accepted, CONFIRMED or not (tools/promote_model.py): guard went red [1 failed in 5.70s]"
+    },
+    "PR1c": {
+     "ok": true,
+     "note": "a column the live path never builds accepted (served as 0.0) (tools/promote_model.py): guard went red [1 failed in 5.30s]"
+    },
+    "PR1d": {
+     "ok": true,
+     "note": "a backup holding other bytes overwritten (tools/promote_model.py): guard went red [1 failed in 4.44s]"
+    }
+   },
+   "mutation": "4 of 4 mutations went red (PR1a, PR1b, PR1c, PR1d)"
+  },
+  {
+   "id": "PR2",
+   "what": "models/role_index.json and models/perf_index.json were fitted at 1788379502, before the promoted model's norms (norms_as_of 1793836800). The dashboard's player rating combines the model's norms with those indexes, so it mixes two fits. Found by the audit's manifest check after the promotion. Fixed on 2026-12-22: both indexes refitted as of 1793836800 and recorded in the manifest; check_manifest and --status no longer report it.",
+   "evidence": "reports/model_manifest.json (artifacts.*.as_of against model.joblib norms_as_of); tools/audit.py check_manifest; python tools/promote_model.py --status",
+   "guard": "tools/audit.py::check_manifest",
+   "status": "guarded",
+   "enforcement": "manual audit",
+   "mutation_verified": false
+  },
+  {
+   "id": "PR3",
+   "what": "The figure audit's window for the loose test-set-size wordings ('N test matches', 'N held-out matches', 'n = N') is 10% around the current test-set size, so swapping the test set (about 10,000 to 38,256 matches) silently stops flagging the old size in those wordings. A stale figure that a stale report still holds (metrics.json's n_test 10,063) is accepted too.",
+   "evidence": "tools/audit.py check_figures (SIZE_WINDOW, NEAR_SIZE, report_figures)",
+   "guard": "test/test_review_guards.py::test_an_explicit_stale_size_is_caught_after_the_test_set_grows",
+   "status": "partial",
+   "uncovered": "Only the wordings that cannot mean a subset are flagged whatever the new size. The three loose wordings of an old size more than 10% from the new n_test are not flagged, and any size a stale report still records is accepted; closing either needs the audit to remember earlier test-set sizes, a change to tools/audit.py.",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation": "the 10% window applied to the explicit test-set wordings too (tools/audit.py): guard went red [1 failed in 8.80s]"
+  },
+  {
+   "id": "PR4",
+   "what": "Regenerating the manifest (python -m valwr.model.manifest) rebuilt it from the files on disk and would have stripped the promotion's 'built' record and the model's confirmation record, leaving a promoted model described as a rebuild.",
+   "evidence": "valwr/model/manifest.py; test/test_promote.py (manifest CLI tests)",
+   "guard": "test/test_promote.py::test_manifest_cli_keeps_the_promotion_record",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PR4a": {
+     "ok": true,
+     "note": "manifest regeneration rewrites a promotion from the files alone (valwr/model/manifest.py): guard went red [1 failed in 5.00s]"
+    },
+    "PR4b": {
+     "ok": true,
+     "note": "a promotion record kept for a model that was replaced (valwr/model/manifest.py): guard went red [1 failed in 5.88s]"
+    }
+   },
+   "mutation": "2 of 2 mutations went red (PR4a, PR4b)"
+  },
+  {
+   "id": "PR5",
+   "what": "There was no way to see which model the dashboard will load, and whether the manifest and indexes agree with it, without starting the dashboard. tools/promote_model.py --status reads the files only and says so.",
+   "evidence": "tools/promote_model.py (status, --status); test/test_promote.py (--status tests)",
+   "guard": "test/test_promote.py::test_status_reports_the_installed_model_and_agreement",
+   "status": "guarded",
+   "enforcement": "pytest",
+   "mutation_verified": true,
+   "mutation_members": {
+    "PR5a": {
+     "ok": true,
+     "note": "--status no longer reports the installed bundle's sha256 (tools/promote_model.py): guard went red [1 failed in 6.60s]"
+    },
+    "PR5b": {
+     "ok": true,
+     "note": "--status calls an index older than the norms OK (tools/promote_model.py): guard went red [1 failed in 4.17s]"
+    },
+    "PR5c": {
+     "ok": true,
+     "note": "--status falls through to a promotion (tools/promote_model.py): guard went red [1 failed in 6.70s]"
+    }
+   },
+   "mutation": "3 of 3 mutations went red (PR5a, PR5b, PR5c)"
+  },
+  {
+   "id": "PR6",
+   "what": "Retracted: early in the project the owner was told that 55-60% pre-match accuracy was plausible. The measured ceiling on this data is 54-55%, and the rank model confirmed on the locked confirmation set (holdout look 2, 28,670 matches) scored 53.8% (AUC 0.5534, log loss 0.6892).",
+   "evidence": "The claim was made in conversation, not in a doc. Correction: reports/holdout_ledger.jsonl (look 2 result: CONFIRMED, candidate accuracy 0.5382); docs/MODELING.md ('Expected, then measured')",
+   "guard": "test/test_review_guards.py::test_the_retracted_accuracy_expectation_is_kept_corrected",
+   "status": "retracted-claim",
+   "enforcement": "pytest",
+   "mutation_verified": false
   }
  ]
 }

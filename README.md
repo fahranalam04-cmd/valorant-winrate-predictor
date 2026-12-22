@@ -109,26 +109,56 @@ Countermeasures, enforced in tests rather than by discipline:
 
 ## Results
 
+The table below is the shipped model's own development test slice, written by
+the training run. Quote the locked-holdout figures in the next section
+instead: 53.8% accuracy, AUC 0.5534, log loss 0.6892.
+
 <!-- results:start -->
-Measured on a held-out, time-ordered test set of **10,063 matches** never touched during training or tuning. 46,425 training matches; 52 features.
+Measured on a held-out, time-ordered test set of **38,256 matches** never touched during training or tuning. 66,999 training matches; 55 features.
 
 | Model | Log loss | AUC | Accuracy |
 |---|---|---|---|
-| Margin regression | 0.6894 | 0.547 | 53.4% |
-| Logistic + margin blend | 0.6896 | 0.547 | 53.5% |
-| **Logistic regression (52 features)** | **0.6898** | 0.546 | **53.2% ± 1.0%** |
-| Gradient boosting | 0.6911 | 0.541 | 52.9% |
-| Player rating alone (1 feature) | 0.6922 | 0.526 | 52.0% |
-| Best player's rank (1 feature) | 0.6925 | 0.517 | 50.7% |
-| Average rank — *the baseline to beat* | 0.6928 | 0.521 | 51.5% |
-| Coin flip | 0.6931 | 0.500 | 50.0% |
+| Logistic + margin blend | 0.6875 | 0.559 | 54.2% |
+| Margin regression | 0.6876 | 0.559 | 54.2% |
+| **Logistic regression (55 features)** | **0.6878** | 0.559 | **54.2% ± 0.5%** |
+| Gradient boosting | 0.6879 | 0.558 | 54.1% |
+| Player rating alone (1 feature) | 0.6917 | 0.530 | 52.0% |
+| Best player's rank (1 feature) | 0.6926 | 0.517 | 51.2% |
+| Coin flip | 0.6931 | 0.500 | 50.3% |
+| Average rank — *the baseline to beat* | 0.6933 | 0.500 | 50.3% |
 
-**Bold is the shipped model.** Logistic regression (52 features) is not the lowest log loss, but 4 models finish within one standard error (0.0011) of the best, and among those the simplest one ships. The ranking at the top of this table flips between runs, because the gaps are smaller than the noise.
+**Bold is the shipped model.** Logistic regression (55 features) is not the lowest log loss, but 1 model finishes within one standard error (0.0007) of the best on the validation slice, where the choice is made, and among those the simplest one ships. The ranking at the top of this table flips between runs, because the gaps are smaller than the noise.
 
-**Leakage check: 25 independent label shuffles, mean AUC 0.4986 ± 0.0075, 0 of 25 above the 0.55 alarm threshold.** One draw is not a test — a single shuffle has a standard deviation near 0.007, so any one of them can land anywhere and mean nothing.
+**Leakage check: 25 independent label shuffles, mean AUC 0.5012 ± 0.0070, 0 of 25 above the 0.55 alarm threshold.** One draw is not a test — a single shuffle has a standard deviation near 0.007, so any one of them can land anywhere and mean nothing.
 
-Split by how many of the ten players had prior history: **5-6** 0.542, **7-8** 0.537, **9-10** 0.561. Not monotonic, and it flips between retrains — see [docs/MODEL-CHOICE.md](docs/MODEL-CHOICE.md).
+Split by how many of the ten players had prior history: **5-6** 0.545, **7-8** 0.549, **9-10** 0.565. Rising with coverage, as expected.
 <!-- results:end -->
+
+### Confirmed on a locked holdout
+
+The shipped model is the logistic regression on feature set `v1+rank` (55
+features: the original 52, plus each team's average rank movement over its
+players' last 5 and last 20 matches and its average distance below peak rank).
+It was trained on matches before 5 November 2026 (`TRAIN_END` 1793836800) and
+promoted on 2026-12-19. Before it
+shipped it passed the acceptance gate on validation and was then scored once on
+a locked confirmation set it had never touched: **28,670 matches over 11
+days**, paired against the same model without the rank features (retrained
+through the same date).
+
+| | Log loss | AUC | Accuracy |
+|---|---|---|---|
+| **Rank model (shipped)** | **0.6892** | **0.5534** | **53.8%** |
+| Without the rank features | 0.6902 | 0.5459 | 53.0% |
+
+The paired log-loss gain is +0.00104 against a day-clustered standard error
+of 0.00028, which clears the pre-registered bar of two standard errors. That
+makes it a real improvement, and a small one. It is close to the ceiling that
+matchmaking leaves, because matchmaking already balances the teams. Eleven days
+is fewer than the gate's 21, so treat those standard errors as rough. The
+headline test is still the prospective set, which has not been scored. The
+full record is in [reports/holdout_preregistration.md](reports/holdout_preregistration.md)
+(Result section).
 
 Why the linear model rather than the gradient booster, and what else was tried
 and rejected — Bradley-Terry player strength, symmetric augmentation, the
@@ -139,13 +169,17 @@ and rejected, and what each model actually does.
 
 ### It beats rank where rank tells you nothing
 
+*Not yet regenerated for the rank model. The figures in this section and the
+next two (calibration and feature importance, including both charts) were
+measured on the previous shipped model: 52 features, 10,063 test matches.*
+
 The honest test is the subset where both teams have the same average rank —
 within half a tier, where matchmaking did its job and anything left is genuine
 residual rather than rank in disguise. On those 4,132 test matches:
 
 | Model | Log loss | AUC | Accuracy |
 |---|---|---|---|
-| **Logistic regression (shipped)** | **0.6859** | **0.568** | **54.6% ± 1.5%** |
+| **Logistic regression (previous shipped model)** | **0.6859** | **0.568** | **54.6% ± 1.5%** |
 | Coin flip | 0.6931 | 0.500 | 50.6% |
 | Average rank | 0.6932 | 0.493 | 49.4% |
 
@@ -156,7 +190,12 @@ Regenerate with `python -m valwr.model.analyze`.
 
 ### How far to trust a percentage
 
-![Calibration of the shipped model on 10,063 held-out matches](reports/reliability.png)
+![Calibration of the previous shipped model on 10,063 held-out matches](reports/reliability.png)
+
+*Previous model (see above).* On the rank model's own 38,256-match test slice
+(`reports/results.json`), the top tenth of its calls averaged 61.1% and won
+59.2%, and the bottom tenth averaged 38.8% and won 40.0%. Its expected
+calibration error there is 0.0085, and 0.0127 on the locked confirmation set.
 
 Each point is a tenth of the test set, grouped by predicted probability. When
 the model says 60%, that team won 61% of the time, and across the range it is

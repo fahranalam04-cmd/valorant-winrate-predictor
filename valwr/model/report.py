@@ -26,7 +26,9 @@ END = "<!-- results:end -->"
 # Presentation names, and the order the ladder should be read in. Anything not
 # listed still appears, after these.
 DISPLAY = {
-    "logistic regression": "Logistic regression (52 features)",
+    # The count comes from results.json: a label fixed at 52 kept describing
+    # the old feature set after the 55-feature rank model shipped.
+    "logistic regression": "Logistic regression ({n} features)",
     "logistic + margin blend": "Logistic + margin blend",
     "margin regression": "Margin regression",
     "gradient boosting": "Gradient boosting",
@@ -35,6 +37,10 @@ DISPLAY = {
     "avg rank (fitted)": "Average rank — *the baseline to beat*",
     "coin flip": "Coin flip",
 }
+
+
+def _display(name: str, res: dict) -> str:
+    return DISPLAY.get(name, name).format(n=res.get("n_features", "?"))
 
 
 def ci95(accuracy: float, n: int) -> float:
@@ -64,7 +70,7 @@ def render(res: dict) -> str:
         # Calibrated variants are an implementation detail, not a rung.
         if "isotonic" in r["name"] or "platt" in r["name"]:
             continue
-        label = DISPLAY.get(r["name"], r["name"])
+        label = _display(r["name"], res)
         mark = "**" if r is best else ""
         acc = f"{r['accuracy'] * 100:.1f}%"
         if r is best:
@@ -79,9 +85,10 @@ def render(res: dict) -> str:
         tied = res.get("n_tied")
         out += [
             "",
-            f"**Bold is the shipped model.** {DISPLAY.get(shipped_name, shipped_name)} "
+            f"**Bold is the shipped model.** {_display(shipped_name, res)} "
             f"is not the lowest log loss"
-            + (f", but {tied} models finish within one standard error "
+            + (f", but {tied} {'model finishes' if tied == 1 else 'models finish'}"
+               f" within one standard error "
                f"({se:.4f}) of the best"
                # Runs before selection moved to validation recorded no
                # `selected_on`, and their tie was measured on test.

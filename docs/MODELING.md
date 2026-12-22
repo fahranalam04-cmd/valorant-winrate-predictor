@@ -19,11 +19,16 @@ the ceiling is set by how much matchmaking leaves on the table.
 
 ### Expected, then measured
 
-| Metric | Expected before any data | Measured, 10,316 held-out matches |
+| Metric | Expected before any data | Shipped rank model, 28,670 locked confirmation matches |
 |---|---|---|
-| AUC-ROC | 0.60 – 0.68 | **0.551** |
-| Accuracy | 58 – 64% | **53.8% ± 1.0%** |
-| Log loss | ~0.66 – 0.68 | **0.6890** (coin flip 0.6931) |
+| AUC-ROC | 0.60 – 0.68 | **0.5534** |
+| Accuracy | 58 – 64% | **53.8%** |
+| Log loss | ~0.66 – 0.68 | **0.6892** (coin flip 0.6931) |
+
+These are the figures of the model promoted on 2026-12-19 (feature set
+`v1+rank`), scored once on the locked confirmation set. Without the rank
+features the same model scored 0.5459, 53.0% and 0.6902 there. That is a small
+gain, near the ceiling that matchmaking leaves.
 
 The result landed below the expected range, and the write-up says so rather
 than moving the goalposts. Matchmaking is better at producing even games than
@@ -53,7 +58,8 @@ inverted.
 
 **2. Higher average rank wins.** The honest bar, and the one people skip.
 
-**Measured on the 10,316-match test set: 50.4% accuracy, AUC 0.508** — barely
+**Measured on the shipped model's 38,256-match test slice: 50.3% accuracy, AUC
+0.500** — barely
 distinguishable from the coin flip. Matchmaking equalises rank so effectively
 that rank itself hardly predicts the winner. The room above it is all the room
 there is.
@@ -477,7 +483,8 @@ A model can have good AUC and useless calibration.
   0.6890). The raw logistic model is already calibrated to within a point.
 - Produce a **reliability diagram** — predicted probability vs observed
   frequency, in bins of equal count. It is in the README.
-- Report expected calibration error (ECE): **0.008** on the shipped model.
+- Report expected calibration error (ECE): **0.0085** on the shipped rank model's
+  38,256-match test slice, and 0.0127 on the locked confirmation set.
 - Precision, recall and PR-AUC are reported too, with *Blue wins* as the
   positive class — but for a problem with two symmetric sides they add little
   beyond AUC and accuracy, and are read with that caveat.

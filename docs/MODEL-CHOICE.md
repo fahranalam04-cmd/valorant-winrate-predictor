@@ -21,6 +21,18 @@ candidates' test predictions from the saved bundle to add precision and recall,
 and first proves they are the same predictions by reproducing every recorded
 log loss — so nothing in the tables below was selected on.
 
+> **The shipped model changed on 2026-12-19.** It is now the logistic
+> regression on feature set `v1+rank`: 55 features, trained before
+> `TRAIN_END` 1793836800. It passed the acceptance gate and was confirmed once
+> on the locked confirmation set: **28,670 matches over 11 days**, accuracy
+> 53.8% against 53.0% without the rank features, AUC 0.5534 against 0.5459,
+> log loss 0.6892 against 0.6902. That is a small gain, near the ceiling that
+> matchmaking leaves. See `reports/holdout_preregistration.md` (Result).
+> The tables and figures below were measured on the previous 52-feature model
+> (10,063 test matches). They still explain why the linear model is used, but
+> they have not been regenerated with `tools/model_metrics.py` for the rank
+> model.
+
 ---
 
 ## The models, in plain terms

@@ -1,96 +1,168 @@
 {
   "artifacts": {
     "model.joblib": {
-      "bytes": 754209,
-      "features": 52,
+      "bytes": 716994,
+      "confirmation": {
+        "candidate": {
+          "accuracy": 0.538193,
+          "auc": 0.553395,
+          "ece": 0.012669,
+          "log_loss": 0.689207,
+          "n": 28670,
+          "n_days": 11
+        },
+        "incumbent": {
+          "accuracy": 0.529683,
+          "auc": 0.545932,
+          "ece": 0.016695,
+          "log_loss": 0.690243,
+          "n": 28670,
+          "n_days": 11
+        },
+        "incumbent_sha256": "480cfb530864341f9da750b0e3b9c9618aec23122509cbec1c655f6a58f1e3c8",
+        "look": 2,
+        "reason": "gain +0.00104 > 2 x SE 0.00028 = 0.00055",
+        "rule": "gain-over-2se",
+        "set": "confirmation",
+        "verdict": "CONFIRMED"
+      },
+      "epoch": 1,
+      "feature_set": "v1+rank",
+      "features": 55,
       "model": "logistic regression",
-      "norms_as_of": 1788379502,
-      "sha256": "5180dc108dc3d2233ec4a3123a1f2561cb953e5700f7cdc4f733f29fbd442d12",
+      "norms_as_of": 1793836800,
+      "sha256": "93bbf320ebce2de25670f73d4efa57e8166a0fd2b3693b3414dfc1145b3af805",
       "test": {
-        "accuracy": 0.531949,
-        "auc": 0.546463,
-        "brier": 0.248344,
-        "ece": 0.012059,
-        "log_loss": 0.689802,
-        "n": 10063
-      }
+        "accuracy": 0.541928,
+        "auc": 0.558954,
+        "brier": 0.247333,
+        "ece": 0.008451,
+        "log_loss": 0.687795,
+        "n": 38256
+      },
+      "train_end": 1793836800
     },
     "perf_index.json": {
-      "as_of": 1788379502,
-      "bytes": 836866,
-      "n": 40252,
-      "sha256": "f49d46784a0059edd198fb97ce04844d05492fb38a8945c5f318f99e1d47e4f5",
-      "top1_rate": 0.292
+      "as_of": 1793836800,
+      "bytes": 855383,
+      "n": 41147,
+      "sha256": "a851a1c958131bcbffb959801f100aa4a46493284f8fc4303d111616ea23426a",
+      "top1_rate": 0.288
     },
     "role_index.json": {
-      "as_of": 1788379502,
-      "bytes": 1127108,
-      "n": 26827,
-      "sha256": "df7cbed375e82483b64b87dc99e9475b71f15b79c9b97e1f399d8255bcad1f27",
-      "top1_rate": 0.2897
+      "as_of": 1793836800,
+      "bytes": 1154363,
+      "n": 27483,
+      "sha256": "07c282299258e92544e6f70989ad5584271fc8855870079e175c60bf2142810c",
+      "top1_rate": 0.2893
     }
   },
   "built": {
-    "at": "2026-11-19T07:57:48Z",
-    "by": "tools/rebuild.py",
-    "commit": "9d2b1a3e877be15151cde8067e7882eb99e2f252",
-    "database": {
-      "matches": 87198,
-      "newest_match": 1795070772
-    },
-    "steps": [
-      {
-        "seconds": 2,
-        "step": "refresh the agent and map tables"
+    "at": "2026-12-19T06:47:39Z",
+    "backup": {
+      "model.joblib": {
+        "path": "D:\\valwr\\models-backup\\2026-12-19-pre-rank\\model.joblib",
+        "sha256": "5180dc108dc3d2233ec4a3123a1f2561cb953e5700f7cdc4f733f29fbd442d12"
       },
-      {
-        "seconds": 566,
-        "step": "train the win model"
+      "model_manifest.json": {
+        "path": "D:\\valwr\\models-backup\\2026-12-19-pre-rank\\model_manifest.json",
+        "sha256": "592d138647363af04e9f5e26260d58c64b903c8a15ae19848a00727beacdd75c"
       },
-      {
-        "seconds": 6,
-        "step": "draw the README charts"
-      },
-      {
-        "seconds": 39,
-        "step": "refit the card's reference index"
-      },
-      {
-        "seconds": 28,
-        "step": "measure it"
-      },
-      {
-        "seconds": 26,
-        "step": "measure the above-rank flag"
-      },
-      {
-        "seconds": 10,
-        "step": "refit the per-role index"
-      },
-      {
-        "seconds": 47,
-        "step": "measure the rate the dashboard quotes"
-      },
-      {
-        "seconds": 307,
-        "step": "re-export the sandbox dashboard"
-      },
-      {
-        "seconds": 22,
-        "step": "re-freeze the sandbox benchmark"
-      },
-      {
-        "seconds": 4,
-        "step": "tabulate every model into the docs"
+      "results.json": {
+        "path": "D:\\valwr\\models-backup\\2026-12-19-pre-rank\\results.json",
+        "sha256": "dbe99345406495a368dd3bb975e98eb68003595b59382d0c24ea4dfd1d4976bf"
       }
-    ],
-    "versions": {
-      "joblib": "1.5.3",
-      "lightgbm": "4.7.0",
-      "numpy": "2.5.2",
-      "pandas": "3.0.5",
-      "python": "3.14.2",
-      "scikit-learn": "1.9.0"
-    }
+    },
+    "by": "tools/promote_model.py",
+    "confirmed_by": {
+      "git_commit": "24e80b17d338811365f510729628f96069ee3fa4",
+      "ledger": "holdout_ledger.jsonl",
+      "look": 2,
+      "look_id": "abfdc8dcbf7e4f0ab10b6d3ce1c3c75c",
+      "timestamp": "2026-12-19T02:55:38Z"
+    },
+    "gate": {
+      "commit": "66cc3b8133741c65ba8a66b537681d467b4fc3c5",
+      "incumbent_sha256": "480cfb530864341f9da750b0e3b9c9618aec23122509cbec1c655f6a58f1e3c8",
+      "ledger": "gate_ledger.jsonl",
+      "timestamp": "2026-12-17T21:56:32Z",
+      "verdict": "PASS"
+    },
+    "indexes_built": {
+      "artifacts": [
+        "perf_index.json",
+        "role_index.json"
+      ],
+      "at": "2026-12-22T06:10:45Z",
+      "by": null,
+      "note": "refitted 2026-12-22 at the shipped model's norms (as_of 1793836800) by tools/build_perf_index.py and tools/build_role_index.py through holdout.open_development, top1_rate re-measured by tools/validate_potential.py --write-index and tools/compare_role_score.py --teams 3000 --write-index; previous files backed up to D:/valwr/models-backup/2026-12-19-pre-rank",
+      "previous": {
+        "at": "2026-11-19T07:57:48Z",
+        "by": "tools/rebuild.py",
+        "commit": "9d2b1a3e877be15151cde8067e7882eb99e2f252",
+        "database": {
+          "matches": 87198,
+          "newest_match": 1795070772
+        },
+        "steps": [
+          {
+            "seconds": 2,
+            "step": "refresh the agent and map tables"
+          },
+          {
+            "seconds": 566,
+            "step": "train the win model"
+          },
+          {
+            "seconds": 6,
+            "step": "draw the README charts"
+          },
+          {
+            "seconds": 39,
+            "step": "refit the card's reference index"
+          },
+          {
+            "seconds": 28,
+            "step": "measure it"
+          },
+          {
+            "seconds": 26,
+            "step": "measure the above-rank flag"
+          },
+          {
+            "seconds": 10,
+            "step": "refit the per-role index"
+          },
+          {
+            "seconds": 47,
+            "step": "measure the rate the dashboard quotes"
+          },
+          {
+            "seconds": 307,
+            "step": "re-export the sandbox dashboard"
+          },
+          {
+            "seconds": 22,
+            "step": "re-freeze the sandbox benchmark"
+          },
+          {
+            "seconds": 4,
+            "step": "tabulate every model into the docs"
+          }
+        ],
+        "versions": {
+          "joblib": "1.5.3",
+          "lightgbm": "4.7.0",
+          "numpy": "2.5.2",
+          "pandas": "3.0.5",
+          "python": "3.14.2",
+          "scikit-learn": "1.9.0"
+        }
+      }
+    },
+    "note": "model.joblib promoted, not retrained: the exact bytes of D:/valwr/models-epoch1/cand-rank/model.joblib, trained through TRAIN_END 1793836800 on feature set v1+rank. role_index.json and perf_index.json were not touched; 'indexes_built' is the build that made them.",
+    "promoted_on": "2026-12-19",
+    "replaced_sha256": "5180dc108dc3d2233ec4a3123a1f2561cb953e5700f7cdc4f733f29fbd442d12",
+    "source": "D:/valwr/models-epoch1/cand-rank/model.joblib"
   }
 }

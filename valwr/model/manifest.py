@@ -70,12 +70,75 @@ def describe(models: Path, built: dict | None = None) -> dict:
 
 def write(models: Path, built: dict | None = None,
           path: Path | None = None) -> dict:
-    manifest = describe(models, built)
+    return dump(describe(models, built), path)
+
+
+def dump(manifest: dict, path: Path | None = None) -> dict:
     path = path or PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
                     encoding="utf-8", newline="\n")
     return manifest
+
+
+# --- manifests written by tools/promote_model.py ---------------------------
+#
+# A promotion records what no file on disk can say about itself: which
+# holdout look confirmed the model, the gate verdict, where the bytes came
+# from. describe() rebuilds every entry from fingerprint and facts alone, so
+# rewriting such a manifest the ordinary way silently threw that record away.
+
+PROMOTED_BY = "tools/promote_model.py"
+
+
+class PromotionRecordAtRisk(Exception):
+    """Rewriting would drop a promotion record that still describes the model."""
+
+
+def promoted(manifest: dict | None) -> bool:
+    if not manifest:
+        return False
+    return ((manifest.get("built") or {}).get("by") == PROMOTED_BY
+            or any("confirmation" in (a or {})
+                   for a in (manifest.get("artifacts") or {}).values()))
+
+
+def redescribe(models: Path, held: dict, note: str | None = None) -> dict:
+    """`held`, a promotion's manifest, brought up to date with the files on disk.
+
+    An unchanged file keeps everything recorded about it (the confirmation
+    included); a changed one is described afresh. A changed or missing
+    model.joblib raises PromotionRecordAtRisk: the record describes bytes that
+    are no longer there, and dropping it is a decision, not a refresh.
+    Changed indexes are listed under built["indexes_built"], with `note`
+    saying how they were made (None: not recorded)."""
+    old = held.get("artifacts") or {}
+    want = (old.get("model.joblib") or {}).get("sha256")
+    path = models / "model.joblib"
+    got = fingerprint(path)["sha256"] if path.exists() else None
+    if want != got:
+        raise PromotionRecordAtRisk(
+            f"model.joblib on disk is {got or 'missing'}, not the promoted "
+            f"{want}; rewriting would drop its confirmation record")
+    fresh = describe(models)["artifacts"]
+    arts, changed = {}, []
+    for name, entry in fresh.items():
+        prev = old.get(name) or {}
+        if prev.get("sha256") == entry["sha256"]:
+            arts[name] = {**prev, **entry}
+        else:
+            arts[name] = entry
+            changed.append(name)
+    changed += [n for n in old if n not in fresh]
+    built = dict(held.get("built") or {})
+    if changed:
+        from datetime import datetime, timezone
+        built["indexes_built"] = {
+            "by": None, "note": note or NOT_RECORDED["note"],
+            "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "artifacts": sorted(changed),
+            "previous": built.get("indexes_built")}
+    return {"artifacts": arts, "built": built}
 
 
 def load(path: Path | None = None) -> dict | None:
@@ -96,14 +159,31 @@ def mismatches(models: Path, manifest: dict) -> list[str]:
 
 
 def main(argv=None) -> int:
+    import argparse
+
     from valwr import config
+    ap = argparse.ArgumentParser(prog="valwr.model.manifest")
+    ap.add_argument("--note", help="how changed index files were made, recorded "
+                                   "in a promotion's manifest")
+    ap.add_argument("--force", action="store_true",
+                    help="rewrite from the files alone even if that drops a "
+                         "promotion's confirmation record")
+    args = ap.parse_args(argv)
     models = config.load(require_key=False).models_path
-    # The files a rebuild described are still those files: keep what it
-    # recorded about how they were built, which this cannot know.
     held = load()
-    kept = (held or {}).get("built") if held and not mismatches(models, held) \
-        else None
-    got = write(models, kept)
+    if promoted(held) and not args.force:
+        try:
+            got = dump(redescribe(models, held, args.note))
+        except PromotionRecordAtRisk as e:
+            print(f"  REFUSED: {e}. Re-promote with tools/promote_model.py, "
+                  f"or pass --force to drop the record.")
+            return 2
+    else:
+        # The files a rebuild described are still those files: keep what it
+        # recorded about how they were built, which this cannot know.
+        kept = (held or {}).get("built") if held and not mismatches(models, held) \
+            else None
+        got = write(models, kept)
     for name, a in got["artifacts"].items():
         print(f"  {name:<16} {a['sha256'][:12]}  {a['bytes']:>9,} bytes")
     shown = PATH.relative_to(ROOT) if PATH.is_relative_to(ROOT) else PATH

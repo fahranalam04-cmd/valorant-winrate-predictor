@@ -612,7 +612,7 @@ test-period teams:
 The per-role score trails the old one by 0.4 points, inside the 0.7-point
 standard error, so criterion 1 passes again. Criterion 2 still fails: the
 Initiator and Controller correlations are +0.176 and +0.192 against the
-+0.200 asked for. The dashboard quotes the 29.0%.
++0.200 asked for. The dashboard quoted the 29.0% until 22 December.
 
 | role | rho old | rho new | named old | named new |
 |---|---|---|---|---|
@@ -644,7 +644,32 @@ The criteria are left exactly as they were written. Fixing this means refitting
 the support-role weights on the training period, which changes the shipped
 score, and is recorded in the open items below rather than done in passing.
 
-**It passes criterion 1 and still fails criterion 2.** Top-1 is level with the
+**Refitted to the promoted model's norms, 22 December 2026.** The rank model
+was installed on 19 December, so both indexes were refitted as of its norms
+(27,483 role samples) and measured on 3,000 test-period teams:
+
+| | top-1 |
+|---|---|
+| the old score | 29.7% |
+| **the per-role score** | **28.9%** |
+| career ACS alone | 29.8% |
+| shuffled (control) | 20.4% |
+
+| | per-role minus old | SE | gap / SE |
+|---|---|---|---|
+| top-1 | −0.8 points | 0.7 | −1.1 |
+| Duelist rho | +0.001 | 0.006 | +0.2 |
+| Sentinel rho | −0.014 | 0.011 | −1.2 |
+| Controller rho | −0.008 | 0.012 | −0.7 |
+| Initiator rho | +0.025 | 0.011 | +2.2 |
+
+Both criteria fail on this sample. Top-1 is behind by just over the 0.7-point
+tolerance, and neither Initiator (+0.196) nor Controller (+0.149) reaches
++0.200, though Initiator is within one standard error of it. The score is no
+better than career ACS alone at naming the best player. The dashboard quotes
+the 28.9%.
+
+**On the first tables it passed criterion 1 and failed criterion 2.** Top-1 was level with the
 old score, where the first tables were two points behind it. The best game is
 now recognised about equally often whichever role had it -- 28-30% for every
 role, against 25-35% before -- which is what the per-role score was built to

@@ -674,6 +674,47 @@ MUTATIONS: dict[str, tuple[str, str, str, str]] = {
             '    ap.add_argument("--model", required=True,',
             '    ap.add_argument("--model", default="models/model.joblib",',
             "backtest_live defaults to the shipped model again"),
+    "PR3": ("tools/audit.py",
+            "            if near and abs(got - n_test) / n_test > SIZE_WINDOW:",
+            "            if abs(got - n_test) / n_test > SIZE_WINDOW:",
+            "the 10% window applied to the explicit test-set wordings too"),
+    # --- model promotion, grouped under PR1, PR4 and PR5 ---
+    "PR1a": ("tools/promote_model.py",
+             "    got = sha256(source)",
+             "    got = want_sha",
+             "the source's sha256 taken on trust"),
+    "PR1b": ("tools/promote_model.py",
+             '    if not results or results[-1].get("verdict") != "CONFIRMED":',
+             "    if not results:",
+             "any holdout result accepted, CONFIRMED or not"),
+    "PR1c": ("tools/promote_model.py",
+             "    if unknown:",
+             "    if False:",
+             "a column the live path never builds accepted (served as 0.0)"),
+    "PR1d": ("tools/promote_model.py",
+             "    if dest.exists():",
+             "    if False:",
+             "a backup holding other bytes overwritten"),
+    "PR4a": ("valwr/model/manifest.py",
+             "    if promoted(held) and not args.force:",
+             "    if False:",
+             "manifest regeneration rewrites a promotion from the files alone"),
+    "PR4b": ("valwr/model/manifest.py",
+             "    if want != got:",
+             "    if False:",
+             "a promotion record kept for a model that was replaced"),
+    "PR5a": ("tools/promote_model.py",
+             '    out.update(sha256=sha, model=b.get("best"),',
+             '    out.update(sha256=None, model=b.get("best"),',
+             "--status no longer reports the installed bundle's sha256"),
+    "PR5b": ("tools/promote_model.py",
+             "        if not fits:",
+             "        if False:",
+             "--status calls an index older than the norms OK"),
+    "PR5c": ("tools/promote_model.py",
+             '    if args.status:\n        return 0 if status(models, args.manifest)["ok"] else 1',
+             "    if False:\n        return 0",
+             "--status falls through to a promotion"),
 }
 
 
@@ -728,6 +769,19 @@ MEMBERS: dict[str, tuple[str, str]] = {
     'LV1b': ('LV1', 'test/test_live_fallback.py::test_the_live_roster_fills_never_seen_players_from_the_lobby'),
     'LV1c': ('LV1', 'test/test_live_fallback.py::test_unranked_is_a_real_value_and_not_a_donor'),
     'LV1d': ('LV1', 'test/test_live_fallback.py::test_rounding_is_half_up_not_bankers'),
+    'PR1a': ('PR1', 'test/test_promote.py::test_refuses_bytes_other_than_the_confirmed_sha'),
+    'PR1b': ('PR1', 'test/test_promote.py::test_refuses_without_a_confirmed_holdout_result'),
+    'PR1c': ('PR1', 'test/test_promote.py::'
+                    'test_refuses_a_bundle_with_a_column_the_live_path_never_builds'),
+    'PR1d': ('PR1', 'test/test_promote.py::test_never_overwrites_a_backup_holding_other_bytes'),
+    'PR4a': ('PR4', 'test/test_promote.py::test_manifest_cli_keeps_the_promotion_record'),
+    'PR4b': ('PR4', 'test/test_promote.py::'
+                    'test_manifest_cli_refuses_when_the_promoted_model_was_replaced'),
+    'PR5a': ('PR5', 'test/test_promote.py::test_status_reports_the_installed_model_and_agreement'),
+    'PR5b': ('PR5', 'test/test_promote.py::'
+                    'test_status_flags_an_index_older_than_the_norms_and_a_foreign_model'),
+    'PR5c': ('PR5', 'test/test_promote.py::'
+                    'test_status_cli_needs_no_promotion_arguments_and_changes_nothing'),
 }
 
 # Guard node for an entry whose guard is parametrized, overriding the ledger's.
