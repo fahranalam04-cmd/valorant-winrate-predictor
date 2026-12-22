@@ -155,6 +155,17 @@ body{
 .mapsub b{color:var(--bone-dim);font-weight:600}
 
 /* the odds strip -- angled ends, the way Riot cuts every bar in the game */
+.live{margin-top:18px;padding:14px 16px;background:var(--sunk);
+  border:1px solid var(--line-soft);display:grid;
+  grid-template-columns:auto 1fr auto;gap:6px 18px;align-items:center}
+.livescore{font:700 34px/1 var(--display);font-variant-numeric:tabular-nums}
+.livescore b{color:var(--win)} .livescore i{font-style:normal;color:var(--slate)}
+.livescore b::after{content:"–";color:var(--ghost);margin:0 6px}
+.livebar{height:10px;background:var(--line-soft);overflow:hidden}
+.livebar div{height:100%;background:var(--win)}
+.livep{color:var(--bone-dim);font-size:13px}
+.livep b{color:var(--bone);font:700 24px/1 var(--display)}
+.livenote{grid-column:1/-1;color:var(--bone-dim);font-size:12px}
 .odds{margin-top:18px}
 .oddsbar{display:flex;height:36px;overflow:hidden;
   clip-path:polygon(9px 0,100% 0,calc(100% - 9px) 100%,0 100%)}
@@ -715,6 +726,21 @@ function trackHTML(s){
     out += ` With only ${i0(k)} of ${i0(of)} known, this is
     outside what it was tested on (${i0(fewest)} or more).`;
   return `<div class="callrec">${out}</div>`;
+}
+
+/* The chance of winning from here, at the current score. The odds below it
+   are the loading screen's and never move. "exact" is false when the page was
+   opened mid-match: the score is known, the order of the rounds is not. */
+function liveHTML(s){
+  const l = s.live;
+  if (!l) return "";
+  const p = Math.round(l.own_probability * 100);
+  return `<div class="live"><div class="livescore"><b>${i0(l.ally)}</b>
+      <i>${i0(l.enemy)}</i></div>
+    <div class="livebar"><div style="width:${l.own_probability * 100}%"></div></div>
+    <div class="livep"><b>${p < 1 ? "&lt;1" : p > 99 ? "&gt;99" : p}%</b> to win from here</div>
+    ${l.exact ? "" : `<div class="livenote">Opened mid-match: going by the
+      score alone, not the order of the rounds.</div>`}</div>`;
 }
 
 /* ---------------- roster ---------------- */
@@ -1346,6 +1372,7 @@ function render(msg){
       When one shows it is almost always right; when none shows it means
       unestablished, not solo.</div>`;
 
+  if (!review && !pinnedMatch()) head += liveHTML(s);
   if (s.prediction){
     const own = s.prediction.own_probability;
     const atkPct = isAtk(s.own_team) ? own : 1 - own;

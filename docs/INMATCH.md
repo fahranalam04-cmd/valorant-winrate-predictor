@@ -528,9 +528,10 @@ How to read these:
 The local Riot client integration this project uses (`valwr/live/`) exposes
 neither economy nor alive counts. The client's presence channel is
 *believed* to carry the live round score, as `partyOwnerMatchScoreAllyTeam`
-and `partyOwnerMatchScoreEnemyTeam`. This project does not read those
-fields yet, and nothing here verifies that they exist, update per round, or
-are accurate.
+and `partyOwnerMatchScoreEnemyTeam`. `valwr/live/score.py` reads
+them and `tools/probe_score.py` watches a real match for them; until that has
+been run, nothing here verifies that they exist, update per round, or are
+accurate.
 
 * **Score-state model (B1 and successors):** candidate for live serving
   once the score feed is wired up and checked against real matches. It
@@ -998,8 +999,16 @@ builders:
 * **MA-2 is not live-servable as it stands.** It reads round-start economy
   and completed-round kills, plants and defuses, which the live
   integration does not expose.
-* **MA-1 is the live-capable variant.** It needs only the score, side, map
+* **MA-1 is live-capable.** It needs only the score, side, map
   and the pre-match prior. On inner-val it adds nothing over B1 + prior.
+* **ML-1 is the live candidate** (`valwr/inmatch/live_model.py`). It adds the
+  order of the round wins to MA-1's inputs: the last three results, momentum,
+  streaks, the rounds after a pistol, the first-half margin and each side's
+  record. It reads `LIVE_COLUMNS` only. The attacking side follows from the
+  round number: Red attacks the first half, Blue the second, and overtime
+  alternates starting with Red. That holds on all 1,737,119 played train
+  rounds. Inner-val results, the gate conditions and the known gaps are in
+  addendum 3 of `reports/inmatch_preregistration.md`.
 * **MB-2 is offline only.**
 
 ### Reproducing
@@ -1009,7 +1018,7 @@ bash D:/tools/bin/with-bench-lock.sh .venv/Scripts/python.exe tools/inmatch_prio
 bash D:/tools/bin/with-bench-lock.sh .venv/Scripts/python.exe tools/inmatch_prior.py table   # + manifest
 bash D:/tools/bin/with-bench-lock.sh .venv/Scripts/python.exe tools/inmatch_models.py select --kind match
 bash D:/tools/bin/with-bench-lock.sh .venv/Scripts/python.exe tools/inmatch_models.py select --kind round
-bash D:/tools/bin/with-bench-lock.sh .venv/Scripts/python.exe tools/inmatch_models.py final --kind match --design MA-2
+bash D:/tools/bin/with-bench-lock.sh .venv/Scripts/python.exe tools/inmatch_models.py final --kind match --design MA-2   # or ML-1
 bash D:/tools/bin/with-bench-lock.sh .venv/Scripts/python.exe tools/inmatch_models.py final --kind round --design MB-2
 .venv/Scripts/python.exe -m pytest test/test_inmatch_models.py
 ```

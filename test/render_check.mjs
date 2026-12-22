@@ -231,6 +231,30 @@ render({ status: "match", state: np, top1_rate: 0.296 });
 ck("missing prediction says so",
    /Not enough of the roster/.test(els.stage.innerHTML));
 
+// --- the chance of winning from here -------------------------------------
+{
+  const lv = JSON.parse(JSON.stringify(state));
+  const show = live => { lv.live = live;
+    render({ status: "match", state: lv, top1_rate: 0.296 });
+    return els.stage.innerHTML; };
+  ck("no in-match number, no in-match panel", !/to win from here/.test(show(null)));
+  const l = show({ ally: 7, enemy: 4, exact: true, own_probability: 0.7312 });
+  ck("your score first, then theirs", /<b>7<\/b>\s*<i>4<\/i>/.test(l));
+  ck("the chance from here", /<b>73%<\/b> to win from here/.test(l));
+  ck("a nil score is a number, not a dash",
+     /<b>0<\/b>\s*<i>1<\/i>/.test(show({ ally: 0, enemy: 1, exact: true, own_probability: 0.4 })));
+  ck("nothing about order when it is known", !/Opened mid-match/.test(l));
+  ck("opened mid-match says what it goes by", /Opened mid-match/.test(
+     show({ ally: 7, enemy: 4, exact: false, own_probability: 0.7312 })));
+  render({ status: "match", state: lv, top1_rate: 0.296,
+           review: { settled: false, own_team: lv.own_team } });
+  ck("a match being reviewed shows no running score",
+     !/to win from here/.test(els.stage.innerHTML));
+  render({ status: "match", state: { ...state, match_id: "other" }, top1_rate: 0.296 });
+  ck("never certain", /&gt;99%/.test(
+     show({ ally: 12, enemy: 0, exact: true, own_probability: 0.9991 })));
+}
+
 // --- which side a factor favours ---------------------------------------
 // `predict.top_factors` signs toward TEAM_A (Blue), not toward the viewer.
 // Reading the raw sign as "toward you" was backwards in every match played on

@@ -68,6 +68,9 @@ def record(conn: sqlite3.Connection, state: dict, now: int | None = None) -> boo
     pred = state.get("prediction")
     if not pred:
         return False
+    # The running score is a moment, not the prediction being scored: kept, a
+    # finished match would show whatever it said when the page was opened.
+    state = {**state, "live": None}
     match_id = state["match_id"]
     seen = conn.execute(
         "SELECT phase FROM live_predictions WHERE match_id = ?",

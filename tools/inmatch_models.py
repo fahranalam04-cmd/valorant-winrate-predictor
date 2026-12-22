@@ -2,7 +2,7 @@
 
     tools/inmatch_models.py select --kind match    # designs on inner-train, scored on inner-val
     tools/inmatch_models.py select --kind round
-    tools/inmatch_models.py final --kind match --design MA-2   # fit on all train,
+    tools/inmatch_models.py final --kind match --design MA-2   # or ML-1: fit on all train,
                                                               # write the candidate's files
 
 `select` never reads a row at or after TRAIN_END. `final` fits on train and
@@ -29,7 +29,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from valwr.inmatch import baselines as bl  # noqa: E402
-from valwr.inmatch import gate, match_model, round_model, split  # noqa: E402
+from valwr.inmatch import gate, live_model, match_model, round_model, split  # noqa: E402
 from valwr.inmatch.gate import Inputs  # noqa: E402
 from valwr.model import evaluate as mev  # noqa: E402
 from valwr.model.holdout import TRAIN_END  # noqa: E402
@@ -441,7 +441,8 @@ def write_candidate(kind: str, design: str, xtr: Inputs, lab: pd.DataFrame,
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     keys = gate.KEYS[kind]
-    fitter = match_model.fit if kind == "match" else round_model.fit
+    fitter = (live_model.fit if design == live_model.DESIGN else
+              match_model.fit if kind == "match" else round_model.fit)
     ids = sorted(set(bl._obj(xtr.matches["match_id"])))
     if int(xtr.matches["started_at"].max()) >= TRAIN_END:
         raise AssertionError("a training match at or after TRAIN_END")

@@ -55,6 +55,7 @@ class LiveMatch:
     players: list[LivePlayer] = field(default_factory=list)
     flow: str | None = None         # ProvisioningFlowID, when the client says
     coaches: int = 0                # excluded from `players`, counted here
+    queue: str | None = None        # "competitive", "unrated", ...; None in customs
 
     @property
     def locked_in(self) -> int:
@@ -69,6 +70,12 @@ class LiveMatch:
     @property
     def is_custom(self) -> bool:
         return (self.flow or "").lower() in CUSTOM_FLOWS
+
+    @property
+    def is_competitive(self) -> bool:
+        """A ranked match, said outright. Unlike `is_standard_mode`, a missing
+        field is a no: the in-match model has seen nothing else."""
+        return (self.queue or "").lower() == "competitive"
 
     @property
     def is_standard_mode(self) -> bool:
@@ -163,7 +170,8 @@ def fetch(session: Session, match_id: str, phase: str) -> LiveMatch | None:
                          map_name=_map_name(data.get("MapID")),
                          mode=_map_name(data.get("ModeID")), players=players,
                          flow=data.get("ProvisioningFlowID"),
-                         coaches=len(coaches))
+                         coaches=len(coaches),
+                         queue=(data.get("MatchmakingData") or {}).get("QueueID"))
 
     data = _get(session, f"{session.glz}/pregame/v1/matches/{match_id}")
     if not data:

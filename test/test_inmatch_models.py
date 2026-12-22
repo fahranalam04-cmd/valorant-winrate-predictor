@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from valwr.inmatch import extract, gate, match_model, prior, round_model
+from valwr.inmatch import extract, gate, live_model, match_model, prior, round_model
 from valwr.inmatch.gate import Inputs, _Disguise, _plain, _truncate, swap_teams
 from valwr.inmatch.synthetic import build_match
 
@@ -132,10 +132,23 @@ def _round_inputs(world, mids=None):
     return x, lab.reset_index(drop=True)
 
 
+ALL_MATCH_DESIGNS = (*match_model.DESIGNS, live_model.DESIGN)
+
+
+def _live_only(x):
+    """The inputs with every column a live match cannot show removed."""
+    return Inputs(x.rounds[live_model.LIVE_COLUMNS], x.events, x.matches, x.states)
+
+
+def _fit_match(x, lab, design):
+    return (live_model if design == live_model.DESIGN else match_model).fit(x, lab, design)
+
+
 @pytest.fixture(scope="module")
 def match_models(world):
     x, lab = _match_inputs(world)
-    return {d: match_model.fit(x, lab, d) for d in match_model.DESIGNS}
+    return {**{d: match_model.fit(x, lab, d) for d in match_model.DESIGNS},
+            live_model.DESIGN: live_model.fit(_live_only(x), lab)}
 
 
 @pytest.fixture(scope="module")
@@ -148,7 +161,7 @@ def round_models(world):
 # Model A
 
 
-@pytest.mark.parametrize("design", match_model.DESIGNS)
+@pytest.mark.parametrize("design", ALL_MATCH_DESIGNS)
 def test_cutting_a_match_at_any_round_leaves_earlier_predictions_unchanged(
         world, match_models, design):
     model = match_models[design]
@@ -160,7 +173,7 @@ def test_cutting_a_match_at_any_round_leaves_earlier_predictions_unchanged(
             assert np.abs(cut - full.loc[cut.index]).max() <= 1e-12
 
 
-@pytest.mark.parametrize("design", match_model.DESIGNS)
+@pytest.mark.parametrize("design", ALL_MATCH_DESIGNS)
 def test_swapping_the_teams_gives_one_minus_p(world, match_models, design):
     x, _ = _match_inputs(world, [f"M{i:03d}" for i in range(0, 160, 7)])
     p = match_models[design].predict(x)["p"].to_numpy()
@@ -168,7 +181,7 @@ def test_swapping_the_teams_gives_one_minus_p(world, match_models, design):
     assert np.abs(q - (1 - p)).max() <= 1e-9
 
 
-@pytest.mark.parametrize("design", match_model.DESIGNS)
+@pytest.mark.parametrize("design", ALL_MATCH_DESIGNS)
 def test_the_opening_prediction_is_the_prior_exactly(world, match_models, design):
     x, _ = _match_inputs(world)
     out = match_models[design].predict(x)
@@ -178,7 +191,7 @@ def test_the_opening_prediction_is_the_prior_exactly(world, match_models, design
     assert (out.loc[out["round_no"] > 0, "p"] != 0.5).any()
 
 
-@pytest.mark.parametrize("design", match_model.DESIGNS)
+@pytest.mark.parametrize("design", ALL_MATCH_DESIGNS)
 def test_a_refit_on_disguised_shuffled_inputs_reproduces_the_predictions(
         world, match_models, design):
     x, lab = _match_inputs(world)
@@ -186,7 +199,7 @@ def test_a_refit_on_disguised_shuffled_inputs_reproduces_the_predictions(
     perm = np.random.default_rng(4).permutation(len(x.rounds))
     xs = Inputs(x.rounds.iloc[perm].reset_index(drop=True), x.events,
                 x.matches.iloc[::-1].reset_index(drop=True), x.states)
-    refit = match_model.fit(d.inputs(xs), d.frame(lab), design)
+    refit = _fit_match(d.inputs(xs), d.frame(lab), design)
     got = refit.predict(d.inputs(x))["p"].to_numpy()
     want = match_models[design].predict(x)["p"].to_numpy()
     assert np.abs(got - want).max() <= 1e-9
@@ -209,7 +222,7 @@ def test_a_match_without_a_prior_is_refused(world, match_models):
         match_models["MA-1"].predict(x)
 
 
-@pytest.mark.parametrize("design", match_model.DESIGNS)
+@pytest.mark.parametrize("design", ALL_MATCH_DESIGNS)
 def test_the_temperature_keeps_the_model_odd(world, match_models, design):
     """Whatever the temperature, swapping the teams gives exactly 1 - p, and
     the temperature does change the predictions (it is applied)."""
@@ -225,6 +238,73 @@ def test_the_temperature_keeps_the_model_odd(world, match_models, design):
         seen.append(p)
     later = x.states["round_no"].to_numpy() > 0
     assert np.abs(seen[0][later] - seen[2][later]).max() > 1e-3
+
+
+def test_the_live_model_needs_only_live_columns(world, match_models):
+    """ML-1 fitted and run on LIVE_COLUMNS alone equals ML-1 handed
+    everything, and its candidate declares exactly those columns."""
+    x, lab = _match_inputs(world)
+    model = match_models["ML-1"]
+    a = model.predict(_live_only(x))["p"].to_numpy()
+    assert np.array_equal(a, model.predict(x)["p"].to_numpy())
+    assert not {c for c in live_model.LIVE_COLUMNS
+                if c.startswith("post_")} - {"post_played", "post_winner"}
+    c = _candidate("match_ml1")
+    assert c.columns == {"rounds": live_model.LIVE_COLUMNS, "events": []}
+
+
+def test_the_live_path_features_match_a_plain_walk_through_each_match(world):
+    """Every path feature against an independent round-by-round count."""
+    x, _ = _match_inputs(world, [f"M{i:03d}" for i in range(0, 160, 3)])
+    got = live_model.path_features(x.rounds).set_index(["match_id", "round_no"])
+    seen_ot = False
+    for mid, g in x.rounds.groupby("match_id"):
+        won = []                                     # +1 Blue, -1 Red, 0 unplayed
+        att = []
+        for r in g.sort_values("round_no").itertuples():
+            n = r.round_no
+            seen_ot |= n > 24
+            f = got.loc[(mid, n)]
+            back = [won[-k] if len(won) >= k else 0 for k in (1, 2, 3)]
+            assert [f["w1"], f["w2"], f["w3"]] == back
+            assert f["mom"] == pytest.approx(sum(w * 0.7 ** i for i, w in
+                                                 enumerate(reversed(won))))
+
+            def run(seq):
+                k = 0
+                while k < len(seq) and seq[-1 - k] == seq[-1] != 0:
+                    k += 1
+                return max(-5, min(5, k * seq[-1])) if seq else 0
+            assert f["streak"] == run(won)
+            start = 0 if n < 12 else 12 if n < 24 else n
+            half = [w for w in won[start:] if w]
+            assert f["half_streak"] == run(half)
+            pist = won[0] if 1 <= n <= 3 else won[12] if 13 <= n <= 15 else 0
+            assert [f["pp1"], f["pp2"], f["pp3"]] == [
+                pist * (n in (k, 12 + k)) for k in (1, 2, 3)]
+            assert f["half1"] == (sum(won[:12]) if n >= 12 else 0)
+            played = max(sum(w != 0 for w in won), 1)
+            assert f["att_net"] == pytest.approx(
+                sum(w for w, a in zip(won, att) if w == a) / played)
+            assert f["def_net"] == pytest.approx(
+                sum(w for w, a in zip(won, att) if w == -a) / played)
+            won.append((1 if r.post_winner == "Blue" else -1) if r.post_played else 0)
+            att.append(1 if r.attacker == "Blue" else -1)
+    assert seen_ot
+
+
+def test_the_attacker_rule_matches_every_synthetic_round(world):
+    r = world[0]
+    assert [live_model.attacker_of(int(n)) for n in r["round_no"]] == list(r["attacker"])
+
+
+def test_the_fallback_is_the_prior_at_nil_nil_and_follows_the_score(match_models):
+    m = match_models["ML-1"]
+    assert m.fallback(0, 0, "Ascent", 0.61) == 0.61
+    # The two sides differ, so this is not an exact mirror: ahead beats level
+    # beats behind.
+    p = [m.fallback(b, 12 - b, "Ascent", 0.5) for b in (3, 6, 9)]
+    assert p[0] < p[1] < p[2] and all(0 < q < 1 for q in p)
 
 
 def test_the_fitted_temperature_is_inside_its_bounds():
@@ -551,7 +631,7 @@ def _candidate(name):
     return _candidate_module(name).CANDIDATE
 
 
-@pytest.mark.parametrize("name", ["match_ma2", "round_mb2"])
+@pytest.mark.parametrize("name", ["match_ma2", "match_ml1", "round_mb2"])
 def test_candidate_fit_reads_nothing_from_disk_and_follows_its_inputs(world, monkeypatch,
                                                                       name):
     """fit() learns from the inputs it is handed: it opens no file (the
@@ -560,7 +640,7 @@ def test_candidate_fit_reads_nothing_from_disk_and_follows_its_inputs(world, mon
     import builtins
     import pickle
     mod = _candidate_module(name)
-    inputs = _match_inputs if name == "match_ma2" else _round_inputs
+    inputs = _round_inputs if name == "round_mb2" else _match_inputs
     x, lab = inputs(world)
     half = sorted(set(world[2]["match_id"]))[::2]
     xh, labh = inputs(world, half)
@@ -582,13 +662,14 @@ def test_candidate_fit_reads_nothing_from_disk_and_follows_its_inputs(world, mon
 def test_candidate_files_declare_the_contract():
     from valwr.model.holdout import TRAIN_END
     a, b = _candidate("match_ma2"), _candidate("round_mb2")
-    assert (a.kind, b.kind) == ("match", "round")
-    for c in (a, b):
+    live = _candidate("match_ml1")
+    assert (a.kind, live.kind, b.kind) == ("match", "match", "round")
+    for c in (a, live, b):
         assert c.validation_fitted == []
         assert c.train_end == TRAIN_END
         assert callable(c.fit) and callable(c.predict)
         assert not c.name.startswith("known_answer_")
-    assert a.prior["scheme"] == "time-forward"
+    assert a.prior["scheme"] == live.prior["scheme"] == "time-forward"
     assert gate.prior_manifest_path(a.prior["table"]).name == "prior.manifest.json"
     assert a.columns["events"] == [] and b.columns["events"]
     assert b.prior is None and b.notes["offline_only"] is True
@@ -663,7 +744,7 @@ def _dry_candidate(name, data, sp, table, out):
     def inputs(s, sample):
         mm = m[sp == s].reset_index(drop=True)
         if kind == "match":
-            cols = [*match_model.ROUND_COLUMNS, "post_state_valid"]
+            cols = [*cand.columns["rounds"], "post_state_valid"]
             return im.assemble_match_inputs(mm, data.rounds.loc[r_sp == s, cols]
                                             .reset_index(drop=True))
         r = data.rounds.loc[r_sp == s, round_model.ROUND_COLUMNS].reset_index(drop=True)
@@ -683,7 +764,7 @@ def _dry_candidate(name, data, sp, table, out):
         prior=None if cand.prior is None else {**cand.prior, "table": tpath})
 
 
-@pytest.mark.parametrize("name", ["match_ma2", "round_mb2"])
+@pytest.mark.parametrize("name", ["match_ma2", "match_ml1", "round_mb2"])
 def test_the_real_candidate_modules_pass_the_gates_contract_on_synthetic_data(
         dry_world, tmp_path, monkeypatch, name):
     """Every requirement runs, and none fails for a contract, declaration,

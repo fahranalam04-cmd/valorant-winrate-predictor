@@ -121,6 +121,66 @@ real attempt.
   train, 0.532 fitted on the judged validation states.
 - **Round memory:** trivial round candidates now peak at 4.5–4.8 GB.
 
+## Addendum 3 (2026-12-22, before match-kind attempt 2)
+
+Attempt 1 of the match kind was MA-2 (PASS). MA-2 cannot be served: it reads
+economy and combat the live client does not expose. Attempt 2 judges a model
+that reads only what a live match can show.
+
+| kind | attempt | candidate | file |
+|---|---|---|---|
+| match | 2 of 3 | ML-1 | `valwr/inmatch/candidates/match_ml1.py` |
+
+- **What it reads.** `live_model.LIVE_COLUMNS`: score, attacking side, map,
+  whether a round was played and who won it, plus the declared prior. The
+  candidate declares only those columns. The gate withholds combat columns on
+  that basis but always loads loadout and credits, so what shows ML-1 does not
+  read them is a test that fits and runs it on `LIVE_COLUMNS` alone.
+- **How it was chosen.** On the inner validation window (train slice only),
+  by a rule written before the run (addendum 2 of
+  `D:/valwr/data/inmatch-models/PREREGISTRATION.txt`): beat all three baselines by more than 2 SE
+  on close states. Gains in 10⁻³ log loss: +1.846 ± 0.339 (fitted weight),
+  +2.746 ± 0.630 (weight 1), +1.836 ± 0.341 (oracle weight). A LightGBM
+  version was not better and was dropped. The repository code reproduces the
+  prototype's 171,219 predictions exactly. The final fit's temperature window
+  (the last 10% of train matches) overlaps that inner window, as MA-2's did.
+- **What was seen beforehand.** That window had already been used to choose
+  MA-2, so these gains lean optimistic. MA-2's gate verdict lines were known.
+  No per-state table from the gate was used. Accuracy by round and at several
+  confidence levels was also computed on the inner window, after ML-1 was
+  chosen; nothing in ML-1 was changed because of it.
+- **Expected size.** Small: roughly half MA-2's gain. All-state accuracy on
+  the inner window was 73.6%, against 73.4% for B1 + prior. The gate's rules
+  are unchanged; accuracy is not one of them.
+- **The prior.** The gate's prior table is built on feature set v1. The
+  dashboard's pre-match model is now v1+rank. ML-1 would be served with a prior
+  it was not judged with. This is disclosed, not corrected: rebuilding the
+  prior table would change the baseline as well as the candidate.
+- **Joining late.** With the score known but the order of rounds unknown, the
+  dashboard uses `LiveModel.fallback` (B1 and the prior). The gate does not
+  judge that path, and it claims no gain over B1 + prior.
+- **Training size.** On the inner window the gain over B1 + prior (fitted
+  weight, close states, 10⁻³) was -3.564 ± 1.472 with 9,500 training matches,
+  +1.023 ± 0.440 with 19,000, +1.262 ± 0.439 with 38,000 and +1.846 ± 0.339 with all
+  75,939. Only ML-1 was refitted at each size: the baseline kept all 75,939
+  matches, each smaller size is one random subset, and the SEs leave that
+  choice out. The gate candidate trains on all 84,228 train matches and is judged on
+  the 36,840 validation matches.
+- **What would be served after a PASS, decided now.** The judged model file
+  itself, copied by `tools/install_inmatch.py`, which refuses anything else. No
+  refit on later matches is served under this verdict. After a FAIL nothing is
+  served.
+- **Not covered by the verdict.** The served prior comes from v1+rank, which was
+  itself confirmed on the locked pre-match confirmation window. No sealed
+  in-match scorer exists yet, so a PASS stays a development-data result.
+- **Extra condition for this attempt.** It is not run until a real match has
+  shown that the client exposes the score and that it changes as each round
+  ends (`tools/probe_score.py`). Without that the model could not be served and
+  the attempt would be wasted. It counts as shown when one match gives at
+  least five score changes starting from 0-0, each adding exactly one round to
+  exactly one team (so none is missed at a two-second poll), and the player or
+  the recorded result confirms which number is their own team's.
+
 ## Conditions for running an attempt
 
 1. Working tree clean; the ledger line records the true commit.
