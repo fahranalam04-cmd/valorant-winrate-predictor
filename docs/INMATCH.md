@@ -1009,6 +1009,10 @@ builders:
   alternates starting with Red. That holds on all 1,737,119 played train
   rounds. Inner-val results, the gate conditions and the known gaps are in
   addendum 3 of `reports/inmatch_preregistration.md`.
+  The page adds a "strong call" label when the live number shows 80% or more
+  for either team. On inner-val, ML-1 calls at that bar were right 90.7% of
+  the time, in 36.0% of rounds; B1 + prior does the same (90.6%). It is a
+  reading aid, not a gain, and no gate has judged it.
 * **MB-2 is offline only.**
 
 ### Reproducing

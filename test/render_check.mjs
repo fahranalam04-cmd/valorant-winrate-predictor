@@ -240,6 +240,12 @@ ck("missing prediction says so",
   ck("no in-match number, no in-match panel", !/to win from here/.test(show(null)));
   const l = show({ ally: 7, enemy: 4, exact: true, own_probability: 0.7312 });
   ck("your score first, then theirs", /<b>7<\/b>\s*<i>4<\/i>/.test(l));
+  const call = p => (/Strong call: (your|enemy) team wins/.exec(
+    show({ ally: 5, enemy: 5, exact: true, own_probability: p })) || [])[1];
+  ck("a strong call starts at 80% on screen, either way",
+     call(0.794) === undefined && call(0.796) === "your"
+     && call(0.206) === undefined && call(0.204) === "enemy"
+     && call(0.5) === undefined && call(0.0004) === "enemy");
   ck("the chance from here", /<b>73%<\/b> to win from here/.test(l));
   ck("a nil score is a number, not a dash",
      /<b>0<\/b>\s*<i>1<\/i>/.test(show({ ally: 0, enemy: 1, exact: true, own_probability: 0.4 })));
