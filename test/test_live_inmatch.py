@@ -252,19 +252,22 @@ def _installer():
     return mod
 
 
-def test_only_the_files_that_passed_are_installed(tmp_path, monkeypatch):
+def test_only_the_files_that_passed_are_installed(tmp_path, monkeypatch, model):
     tool = _installer()
     pkl, ledger, models = tmp_path / "m.pkl", tmp_path / "ledger.jsonl", tmp_path / "models"
-    pkl.write_bytes(b"the model")
+    pkl.write_bytes(pickle.dumps(model[0]))
+    prior = tmp_path / "prior.parquet"
+    tool.gate.prior_manifest_path(prior).write_text("judged")
     models.mkdir()
-    cand = SimpleNamespace(name="match_ML-1", artifacts=[pkl])
+    cand = SimpleNamespace(name="match_ML-1", artifacts=[pkl], prior={"table": prior})
     monkeypatch.setattr(tool.gate, "load_candidate", lambda p: (cand, b""))
     monkeypatch.setattr(tool.gate, "candidate_digest", lambda c, s: "aaa")
 
-    def attempt(*verdicts):
-        ledger.write_text("\n".join(json.dumps(
-            {"event": "verdict", "kind": "match", "candidate": n, "verdict": v,
-             "candidate_sha256": d, "timestamp": "t"}) for n, v, d in verdicts), "utf-8")
+    def attempt(*verdicts, number=2, dirty=False, after=()):
+        lines = [{"event": "started", "kind": "match", "run_id": "r", "dirty": dirty}]
+        lines += [{"event": "verdict", "kind": "match", "candidate": n, "verdict": v, "run_id": "r",
+                   "attempt": number, "candidate_sha256": d, "timestamp": "t"} for n, v, d in verdicts]
+        ledger.write_text("\n".join(['{"cut off', *map(json.dumps, lines), *after]), "utf-8")
         return tool.install(Path("x.py"), models, ledger)
     ok = ("match_ML-1", "PASS", "aaa")
     for bad in ([("match_MA-2", "PASS", "aaa")], [("match_ML-1", "FAIL", "aaa")],
@@ -272,6 +275,17 @@ def test_only_the_files_that_passed_are_installed(tmp_path, monkeypatch):
         with pytest.raises(tool.Refused):
             attempt(*bad)
         assert not list(models.iterdir())
+    for more in ({"number": 4}, {"dirty": True}, {"dirty": None}, {"after": ['{"cut off']},
+                 {"after": [json.dumps({"event": "started", "kind": "match", "run_id": "z"})]}):
+        with pytest.raises(tool.Refused):
+            attempt(ok, **more)
+    good = pkl.read_bytes()
+    pkl.write_bytes(pickle.dumps(object()))         # passed, but not a live model
+    with pytest.raises(tool.Refused, match="cannot run"):
+        attempt(ok)
+    assert not list(models.iterdir())
+    pkl.write_bytes(good)
     attempt(ok)
     assert [f.name for f in models.iterdir()] == [inmatch.MODEL_FILE]
-    assert (models / inmatch.MODEL_FILE).read_bytes() == b"the model"
+    assert (models / inmatch.MODEL_FILE).read_bytes() == good
+    assert (tmp_path / "match_ML-1.prior.manifest.json").read_text() == "judged"

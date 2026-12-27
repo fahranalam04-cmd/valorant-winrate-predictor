@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -350,7 +351,9 @@ def shuffled_target_check(X, y, X_test, y_test, draws: int = 25,
         "std": float(a.std()),
         "min": float(a.min()),
         "max": float(a.max()),
-        "sigmas_from_chance": float(abs(a.mean() - 0.5) / se) if se else 0.0,
+        # No spread (one draw) cannot show the mean is near 0.5.
+        "sigmas_from_chance": (float(abs(a.mean() - 0.5) / se) if se else
+                               0.0 if a.mean() == 0.5 else float("inf")),
         "draws_over_threshold": int((a > 0.55).sum()),
         "draws": draws,
     }
@@ -367,7 +370,8 @@ def trial_models_refusal(models_dir, configured) -> str | None:
     elsewhere) is still caught. Where the models live is config's answer
     alone (test_roleindex), so no path is guessed here."""
     if not models_dir:
-        return ("a trial run (--feature-set, --matrix, --reports or "
+        return ("a trial run (--feature-set, --matrix, --reports, "
+                "--min-coverage, --allow-code-drift or "
                 "--models-dir) needs --models-dir: an explicit directory that "
                 "is not the shipped models directory")
     target = Path(models_dir).resolve()
@@ -408,6 +412,8 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-code-drift", action="store_true",
                     help="train on a matrix whose recorded code digest differs "
                          "from the current code (recorded in the bundle)")
+    ap.add_argument("--replace-promoted", action="store_true",
+                    help="let this ungated run overwrite a promoted model")
     args = ap.parse_args(argv)
     fb.feature_families(args.feature_set)          # an unknown set fails now
 
@@ -418,7 +424,8 @@ def main(argv=None) -> int:
     # redirect results.json while the bundle still went to the shipped
     # models directory, which the dashboard loads.
     trial = bool(args.feature_set != fb.BASE_FEATURE_SET or args.matrix
-                 or args.reports or args.models_dir)
+                 or args.reports or args.models_dir or args.allow_code_drift
+                 or args.min_coverage != ap.get_default("min_coverage"))
     if trial:
         refused = trial_models_refusal(args.models_dir, s.models_path)
         if refused:
@@ -427,6 +434,11 @@ def main(argv=None) -> int:
         models_out = Path(args.models_dir)
     else:
         models_out = s.models_path
+        from valwr.model import manifest
+        refused = None if args.replace_promoted else manifest.replacing_promoted(models_out)
+        if refused:
+            print(f"\n  REFUSED -- {refused}")
+            return 2
 
     conn = open_development(s.database_path)
 
@@ -458,6 +470,7 @@ def main(argv=None) -> int:
                             min_coverage=args.min_coverage,
                             feature_set=args.feature_set)
     if args.rebuild or not cache.exists():
+        meta = {}
         rows = fb.build_all(conn, norms_as_of=b.train_end,
                             min_coverage=args.min_coverage)
         df = fb.drop_other_families(fb.to_frame(rows), args.feature_set)
@@ -482,6 +495,10 @@ def main(argv=None) -> int:
     # reuse them rather than approximating them later.
     from valwr.rating.normalize import build_norms
     from valwr.store import temporal as _temporal
+    if meta.get("db_fingerprint") not in (None, fb.db_fingerprint(conn)):
+        print("  NOTE: the database has changed since this matrix was built, so the "
+              "norms refitted now\n  can differ slightly from the ones its features "
+              "used; --rebuild makes them match")
     norms_used = build_norms(conn, b.train_end)
     prior_used = _temporal.population_win_rate(conn, b.train_end)
 
@@ -713,6 +730,10 @@ def main(argv=None) -> int:
 
     mirror_va = mirror_of[winner_name]
 
+    # Written beside it, then swapped in: stopping mid-write must not leave the
+    # dashboard half a model.
+    target = models / "model.joblib"
+    tmp = target.with_suffix(".training")
     joblib.dump({
         "estimators": estimators,
         "best": winner_name,
@@ -743,7 +764,8 @@ def main(argv=None) -> int:
         "code_drift_allowed": bool(matrix_code != fb.code_digest()),
         "metrics": {r.name: r.__dict__ for r in results},
         "validation_metrics": {r.name: r.__dict__ for r in val_results},
-    }, models / "model.joblib")
+    }, tmp)
+    os.replace(tmp, target)
     print(f"  wrote {models / 'model.joblib'}  (best: {winner_name})")
 
     # Regenerate the README table from what was just measured. Hand-maintained

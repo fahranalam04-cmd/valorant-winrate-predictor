@@ -149,7 +149,11 @@ class Store:
         """Write a plan file, then add it to the queue (atomic replaces)."""
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / name
-        if path.exists():
+        # The same plan outside the queue is a kill between the two writes.
+        def content(p):
+            return {k: v for k, v in p.items() if k != "created_at"}
+        if path.exists() and (name in self.queue()["plans"] or content(json.loads(
+                path.read_text(encoding="utf-8"))) != content(json.loads(json.dumps(plan)))):
             raise FileExistsError(f"{path} exists")
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(plan), encoding="utf-8")
@@ -183,7 +187,14 @@ class Store:
 
     def _journal(self, rec: dict) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
+        torn = False                # a line cut off by a kill must not swallow this one
+        if self.checkpoint.exists() and self.checkpoint.stat().st_size:
+            with open(self.checkpoint, "rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                torn = fh.read(1) != b"\n"
         with open(self.checkpoint, "a", encoding="utf-8") as fh:
+            if torn:
+                fh.write("\n")
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())

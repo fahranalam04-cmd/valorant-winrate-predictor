@@ -480,7 +480,8 @@ def check_manifest(rep: Report) -> None:
         if norms and fitted and fitted < norms:
             rep.problem(f"models/{name}",
                         f"fitted at {fitted}, before the model's norms at "
-                        f"{norms} -- python tools/rebuild.py")
+                        f"{norms} -- refit it: tools/build_role_index.py or "
+                        f"tools/build_perf_index.py")
 
     spec = ROOT / "docs" / "SCORE-SPEC.md"
     rate = role.get("top1_rate")
@@ -504,7 +505,8 @@ def check_manifest(rep: Report) -> None:
     off = manifest.mismatches(models, m)
     if off:
         rep.problem("models/", f"{', '.join(off)} differ from the manifest -- "
-                               f"rebuilt by hand? python tools/rebuild.py")
+                               f"rebuilt by hand? python -m valwr.model.manifest "
+                               f"describes what is there")
 
 
 # --- 2c. reports the docs cite that hold nothing -------------------------

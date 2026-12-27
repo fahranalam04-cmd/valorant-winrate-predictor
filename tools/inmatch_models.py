@@ -280,7 +280,8 @@ def select_match(args) -> dict:
     designs = args.designs.split(",") if args.designs else match_model.DESIGNS
     for d in designs:
         with Peak(f"fit {d}") as pk:
-            model = match_model.fit(xtr, lab, d, log=_log)
+            fitter = live_model.fit if d == live_model.DESIGN else match_model.fit
+            model = fitter(xtr, lab, d, log=_log)
         with Peak(f"predict {d}") as pq_:
             p = predict_chunked(model, xva, ["match_id", "round_no"])
         p = xva.states.merge(p, on=["match_id", "round_no"], how="left")["p"].to_numpy()
@@ -496,7 +497,8 @@ def main(argv=None) -> int:
         path = WORK / f"final_{args.kind}_{args.design}{args.tag}.json"
     res["minutes"] = (time.time() - t0) / 60
     import psutil
-    res["process_peak_gb"] = psutil.Process().memory_info().peak_wset / 2**30
+    mem = psutil.Process().memory_info()            # peak_wset is Windows only
+    res["process_peak_gb"] = getattr(mem, "peak_wset", mem.rss) / 2**30
     path.write_text(json.dumps(res, indent=1, default=float))
     _log(f"wrote {path} ({res['minutes']:.1f} min, process peak "
          f"{res['process_peak_gb']:.2f} GB)")

@@ -95,12 +95,35 @@ class PromotionRecordAtRisk(Exception):
     """Rewriting would drop a promotion record that still describes the model."""
 
 
+PROMOTING = "model.joblib.promotion-unfinished"      # left by tools/promote_model.py
+
+
 def promoted(manifest: dict | None) -> bool:
     if not manifest:
         return False
     return ((manifest.get("built") or {}).get("by") == PROMOTED_BY
             or any("confirmation" in (a or {})
                    for a in (manifest.get("artifacts") or {}).values()))
+
+
+def replacing_promoted(models: Path, path: Path | None = None) -> str | None:
+    """Why a plain retrain may not overwrite `models`/model.joblib, or None.
+
+    A promoted model got there through the gate and a holdout look; a retrain
+    has neither, and would drop the record of both."""
+    held, model = load(path), models / "model.joblib"
+    if (models / PROMOTING).exists():
+        return (f"a promotion into {models} was interrupted; finish it by running "
+                f"tools/promote_model.py again with the same arguments")
+    if not promoted(held) or not model.exists():
+        return None
+    entry = (held.get("artifacts") or {}).get("model.joblib") or {}
+    if entry.get("sha256") != fingerprint(model)["sha256"]:
+        return None
+    return (f"{model} is a promoted model ({entry.get('feature_set')}, holdout look "
+            f"{(entry.get('confirmation') or {}).get('look')}). A retrain would replace "
+            f"it without the gate. Train a trial (--models-dir elsewhere) and promote it "
+            f"with tools/promote_model.py, or pass --replace-promoted")
 
 
 def redescribe(models: Path, held: dict, note: str | None = None) -> dict:

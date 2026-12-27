@@ -111,7 +111,7 @@ def render(ledger: dict) -> str:
         head = "| ID | What went wrong | Guard | Runs in | Mutation-verified |"
         sep = "|---|---|---|---|---|"
         if extra:
-            head, sep = head[:-1] + f" {extra} |", sep + "---|"
+            head, sep = head + f" {extra} |", sep + "---|"
         lines = [head, sep]
         for f in entries:
             guard = f"`{cell(f['guard'])}`" if f.get("guard") else "**none**"

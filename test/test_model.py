@@ -327,3 +327,22 @@ def test_training_reports_where_everything_reads_them():
     with it, and the rebuild's next step read the previous model's report."""
     from valwr.model import calibration, report, train
     assert train.REPORTS / "results.json" == report.RESULTS == calibration.RESULTS
+
+
+def test_the_report_says_why_a_model_that_is_not_the_best_ships():
+    from valwr.model.report import _why_it_ships
+    res = {"n_features": 3, "log_loss_se": 0.01, "n_tied": 1, "shippable": ["a"],
+           "validation": [{"name": "a", "log_loss": 0.690}, {"name": "b", "log_loss": 0.689},
+                          {"name": "c", "log_loss": 0.700}]}
+    text = _why_it_ships("a", res)
+    assert "only trained model here" in text and "1 other scores" in text
+    assert "all within one standard error" in text
+    res["validation"][1]["log_loss"] = 0.6
+    assert "not all within" in _why_it_ships("a", res)
+
+
+def test_one_shuffle_cannot_pass_as_a_clean_check():
+    rng = np.random.default_rng(0)
+    X, y = rng.normal(size=(200, 3)), rng.integers(0, 2, 200)
+    out = train.shuffled_target_check(X, y, X, y, draws=1)
+    assert out["std"] == 0 and not train.shuffled_clean(out)

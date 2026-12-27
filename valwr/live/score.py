@@ -42,7 +42,7 @@ def decode(private: str | None) -> dict | None:
     """The presence payload as a dict, or None if it is not one."""
     try:
         data = json.loads(base64.b64decode(private or "", validate=False))
-    except ValueError:                      # bad base64, bad UTF-8, bad JSON
+    except (ValueError, TypeError):         # bad base64, UTF-8 or JSON; not text at all
         return None
     return data if isinstance(data, dict) else None
 

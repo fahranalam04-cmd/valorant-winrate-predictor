@@ -196,7 +196,7 @@ Start-Process .venv\Scripts\pythonw.exe -ArgumentList '-u','tools/fetch_extra.py
 **Status in one line** (PowerShell, from anywhere):
 
 ```
-& "C:\Users\Fahran\projects\valorant-winrate-predictor\.venv\Scripts\python.exe" "C:\Users\Fahran\projects\valorant-winrate-predictor\tools\fetch_extra.py" status
+& "C:\path\to\valorant-winrate-predictor\.venv\Scripts\python.exe" "C:\path\to\valorant-winrate-predictor\tools\fetch_extra.py" status
 ```
 
 ### The scheduled task
@@ -209,7 +209,7 @@ refused and exits. It does not touch "valwr nightly crawl". Register it from
 a PowerShell prompt as the owner:
 
 ```
-$repo = "C:\Users\Fahran\projects\valorant-winrate-predictor"
+$repo = "C:\path\to\valorant-winrate-predictor"
 $action = New-ScheduledTaskAction -Execute "$repo\.venv\Scripts\pythonw.exe" -Argument "-u tools\fetch_extra.py run" -WorkingDirectory $repo
 $triggers = @((New-ScheduledTaskTrigger -Daily -At 08:35), (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"))
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -Priority 7 -ExecutionTimeLimit (New-TimeSpan -Hours 18) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

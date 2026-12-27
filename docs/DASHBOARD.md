@@ -345,7 +345,9 @@ that was live at the time and the one you have now, on identical matches.
 
 `--retrain` measures, retrains on the grown data, refits the player-score index
 and measures again, then names how many of your matches have moved inside the
-training window and therefore no longer count as a fair test.
+training window and therefore no longer count as a fair test. It refuses to
+overwrite a model that was promoted through the gate unless you add
+`--replace-promoted`.
 
 The prediction stored is the **first** one for the match -- what the page said
 at the loading screen. A later poll knows more, so letting it overwrite would
@@ -392,7 +394,7 @@ confirmed on the locked holdout). How it was chosen, and every other model tried
   and 0.6902. On its 38,256-match test slice, average rank alone scores 50.3%.
   That is a real edge, and the gain from the rank features is small: it sits
   near the ceiling that matchmaking leaves. It is not a forecast to bet on.
-- **The score picks the best player on a team 28.8% of the time**, against 20%
+- **The score picks the best player on a team 28.9% of the time**, against 20%
   by chance, on the newest 3,000 test-period teams. A real edge, not a reliable one — the page footer says the same.
 - **The list order and the number are answering different questions.** The
   0–100 is a percentile *within a role*. The order is across the lobby, by the

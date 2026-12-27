@@ -31,9 +31,10 @@ QUIET_END = dtime(8, 30)
 STOP_MARGIN = timedelta(minutes=3)
 
 # Command lines of valwr processes that spend the API quota. Matched on the
-# command line, never on the process name alone (see stop.bat).
+# command line, never on the process name alone (see stop.bat). The watchdog
+# itself fetches nothing; a crawler it starts is matched on its own.
 FETCHER_PATTERN = re.compile(
-    r"valwr\.collect|valwr\.dash|valwr\.live|valwr\.check|replay_mine",
+    r"valwr\.collect(?!\.watchdog)|valwr\.dash|valwr\.live|valwr\.check|replay_mine",
     re.IGNORECASE)
 # Another fetch_extra counts only when it is a live `run`: `status`, `export`
 # and `run --dry-run` send nothing, and treating them as fetchers let a status
@@ -85,18 +86,22 @@ def list_python_processes() -> list[Proc]:
     script = ("Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
               "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }")
     try:
-        out = subprocess.run(
+        r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, timeout=60,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as e:
         # Unable to look is not the same as nothing running: refuse.
         raise NotAllowed(f"could not list processes to check for other fetchers ({e})") from e
     procs = []
-    for line in out.splitlines():
+    for line in r.stdout.splitlines():
         parts = line.split("\t", 2)
         if len(parts) == 3 and parts[0].isdigit():
             procs.append(Proc(int(parts[0]), int(parts[1] or 0), parts[2]))
+    # This process is a python process, so a list without it is not the list.
+    if r.returncode or os.getpid() not in {p.pid for p in procs}:
+        raise NotAllowed("could not list processes to check for other fetchers "
+                         f"(exit {r.returncode}, {len(procs)} found)")
     return procs
 
 

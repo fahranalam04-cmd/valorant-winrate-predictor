@@ -38,6 +38,8 @@ dependencies = [
     # directly, and passes `ssl=` to the sync client, which 13 introduced.
     "websockets>=13",
     "Pillow>=10.0",
+    # Memory readings in the in-match tools (tools/inmatch_models.py).
+    "psutil>=5.9",
 ]
 
 [project.optional-dependencies]

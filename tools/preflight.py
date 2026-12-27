@@ -101,8 +101,8 @@ def check_all() -> tuple[list[str], list[str], bool]:
             problems.append(
                 "Optional. The models on disk are not the ones "
                 "reports/model_manifest.json describes, so the documented "
-                "figures may not be theirs. Rebuild everything with:  "
-                ".venv\\Scripts\\python tools\\rebuild.py")
+                "figures may not be theirs. Describe what is there with:  "
+                ".venv\\Scripts\\python -m valwr.model.manifest")
         else:
             lines.append(f"{OK}model manifest        matches the described build")
 

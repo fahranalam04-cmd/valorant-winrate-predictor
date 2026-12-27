@@ -1,0 +1,9 @@
+# The in-match gate identifies a judged model by the sha256 of its code files,
+# byte for byte, so a checkout must reproduce the line endings they were judged
+# with. A checkout older than this file keeps its old endings: with nothing
+# uncommitted there, delete valwr/inmatch and `git checkout -- valwr/inmatch`.
+# Everything there is LF except the three files below, which were CRLF.
+valwr/inmatch/**/*.py text eol=lf
+valwr/inmatch/gate.py text eol=crlf
+valwr/inmatch/match_model.py text eol=crlf
+valwr/inmatch/round_model.py text eol=crlf

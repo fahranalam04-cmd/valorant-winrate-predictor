@@ -99,6 +99,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import sqlite3
 import subprocess
 import sys
@@ -745,13 +746,18 @@ def main(argv=None) -> int:
                       "--repeat-look belong to a paired look; pass --incumbent "
                       "and --candidate")
 
-    bundle, bundle_path = None, None
+    bundle, bundle_path, bundle_sha = None, None, None
     pair: dict[str, tuple[Path, dict]] = {}
     shas: dict[str, str] = {}
     if args.set != "live" and not paired:
         bundle_path = Path(args.bundle) if args.bundle else s.models_path / "model.joblib"
-        bundle = joblib.load(bundle_path)
-        why = fitted_problem(bundle)
+        # One read: the bytes scored are the bytes the look line names.
+        raw = bundle_path.read_bytes()
+        bundle_sha = hashlib.sha256(raw).hexdigest()
+        bundle = joblib.load(io.BytesIO(raw))
+        why = fitted_problem(bundle) or unbuilt_columns(bundle)
+        if not why and not serving.servable(bundle.get("best"), bundle.get("estimators") or {}):
+            why = f"it ships {bundle.get('best')!r} but does not hold what serving needs"
         if why:
             return refuse(why)
     for role in ROLES if paired else ():
@@ -821,7 +827,7 @@ def main(argv=None) -> int:
         **({"n_frozen": n_stored} if args.set == "confirmation" else {}),
         "git_commit": commit, "git_dirty": dirty,
         "model": bundle.get("best") if bundle else None,
-        "model_sha256": sha256(bundle_path) if bundle_path else None,
+        "model_sha256": bundle_sha,
         "norms_as_of": bundle.get("norms_as_of") if bundle else None,
         "note": args.note,
         # Paired: both bundles and the rule, on disk before any outcome.

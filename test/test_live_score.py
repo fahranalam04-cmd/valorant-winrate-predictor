@@ -124,3 +124,8 @@ def test_the_probe_records_each_change_once_and_no_identity(monkeypatch):
     assert [(r["ally"], r["enemy"]) for r in rows if "ally" in r] == [(0, 0), (1, 0), (1, 1)]
     assert sum("fields" in r for r in rows) == 1
     assert "SECRET" not in json.dumps(rows) and ME not in json.dumps(rows)
+
+
+def test_a_payload_that_is_not_text_is_no_score():
+    from valwr.live import score as live_score
+    assert live_score.decode(5) is None and live_score.decode({"a": 1}) is None

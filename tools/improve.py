@@ -106,7 +106,7 @@ def fairness(conn, rows) -> dict:
     except ValueError:
         return {}
     # "holdout" is anything at or after the development end. Those matches
-    # were never in any split, and they are counted, not scored, here.
+    # were never in any split, and the guarded connection hides them here.
     out = {"train": [], "val": [], "test": [], "holdout": []}
     for r in rows:
         started = conn.execute(
@@ -159,8 +159,8 @@ def report(conn) -> dict:
         print()
         print(f"  Where these matches sit in the current split: "
               f"{fair['train']} train, {fair['val']} validation, "
-              f"{fair['test']} test, {fair['holdout']} past the development "
-              f"end (never trained on).")
+              f"{fair['test']} test. Matches past the development end are "
+              f"locked away and not shown.")
         if fair["train"]:
             print(f"  {fair['train']} have drifted into the training "
                   f"window and no longer judge the model fairly. They stay "
@@ -204,6 +204,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="improve")
     ap.add_argument("--retrain", action="store_true",
                     help="retrain, then re-measure on the same matches")
+    ap.add_argument("--replace-promoted", action="store_true",
+                    help="with --retrain: let it overwrite a promoted model")
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
@@ -252,7 +254,11 @@ def main(argv=None) -> int:
         # older than its model.
         sys.path.insert(0, str(ROOT / "tools"))
         import rebuild
-        if rebuild.run(s.models_path, s.database_path) != 0:
+        code = rebuild.run(s.models_path, s.database_path,
+                           replace_promoted=args.replace_promoted)
+        if code == 2:                                  # refused; it said why
+            return 2
+        if code != 0:
             print("  the rebuild failed; the previous models are back in place")
             return 1
         print(f"\n  retrained in {time.time() - started:.0f}s")

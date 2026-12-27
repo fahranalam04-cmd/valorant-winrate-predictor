@@ -1546,7 +1546,7 @@ working set and, in brackets, the peak commit (private bytes).
 | frozen fit, match | FAIL | half_refit (0.0% moved), primary | 0 (0) | 0% (0% / 0%) | 78 s / 88 s | 1.81 GB (3.32 GB) |
 | baseline, round | FAIL | primary only | 0 (0) | 100% (100% / 100%) | 530 s / 560 s | 4.54 GB (5.99 GB) |
 | keyed leak, round | FAIL | declared (3.57e-01), no_future (moved 0.358), calibration (0.1091 vs 0.0034) | +0.36151 (0.0002) | 100% | 551 s / 584 s | 4.76 GB (6.28 GB) |
-| prior only, match | not yet run on real data (expected: FAIL, declared and primary; gain exactly 0 against weight 1) | | | | | |
+| prior only, match | run on real data: FAIL, as expected (reports/inmatch_gate_ledger.jsonl) | | | | | |
 
 The round leak no longer fails `opening`, which is reported only for round
 models (AUC at round 0: baseline 0.5297, leak 1.0000); the declared check

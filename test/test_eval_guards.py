@@ -342,6 +342,8 @@ def test_a_trial_run_writes_only_where_it_is_told(env, monkeypatch):
     for args in (("--rebuild", "--matrix", str(matrix)),
                  ("--rebuild", "--reports", str(trial / "reports")),
                  ("--rebuild", "--feature-set", "v1+rank"),
+                 ("--rebuild", "--min-coverage", "3"),
+                 ("--rebuild", "--allow-code-drift"),
                  ("--rebuild", "--matrix", str(matrix),
                   "--models-dir", str(env["tmp"] / "models")),
                  # a trial may not (re)write the shipped matrix either

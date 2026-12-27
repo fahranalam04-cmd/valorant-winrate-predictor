@@ -102,7 +102,7 @@ above their own rank who also top their lobbies far more often than chance.
    smaller than the noise.
 3. **It is symmetric by construction.** Swap the teams and it mirrors to
    machine precision. The booster gives two identical teams different odds.
-4. **It is already calibrated.** Expected calibration error 0.008. Adding an
+4. **It is already calibrated.** Expected calibration error 0.0085. Adding an
    isotonic layer made held-out log loss *worse* (0.6899 against 0.6890), and
    in September, when it was examined closely, had it call Blue in three
    matches out of four.

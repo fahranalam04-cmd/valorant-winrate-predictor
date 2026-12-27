@@ -1548,8 +1548,11 @@ def test_a_paired_look_writes_and_prints_nothing_per_match(
         return real_os_open(path, flags, *a, **k)
 
     def tree(*roots):
+        # Not SQLite's own -shm, its index of the write-ahead log: opening the
+        # database to read it touches that file on Linux, and it holds no rows.
         return {str(p): (p.stat().st_size, p.stat().st_mtime_ns)
-                for r in roots for p in r.rglob("*") if p.is_file()}
+                for r in roots for p in r.rglob("*")
+                if p.is_file() and not p.name.endswith(".db-shm")}
 
     before = tree(tmp_path, ROOT / "reports")
     scorer = _scorer()
@@ -2085,3 +2088,23 @@ def test_the_rehearsal_works_when_the_latest_development_matches_share_one_day(
     rc, lines, _ = _pair(wide, tmp_path, inc, cand)
     assert rc == 0 and [e["kind"] for e in lines] == ["look", "result"]
     assert lines[1]["status"] == "scored"
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda b: b["columns"].append("d_not_a_feature"), "not built by build_match"),
+    (lambda b: b.update(best="gradient boosting"), "does not hold what serving needs")],
+    ids=["column not built", "not servable"])
+def test_a_single_bundle_look_refuses_what_it_could_not_score_fairly(
+        populated, tmp_path, capsys, change, why):
+    """Refused before the look line: a column nothing builds would be scored as
+    0.0, and a model that cannot be served would spend the look."""
+    import joblib
+    path = _bundle(populated, tmp_path / "b.joblib")
+    bundle = joblib.load(path)
+    change(bundle)
+    joblib.dump(bundle, path)
+    ledger = tmp_path / "ledger.jsonl"
+    rc = _scorer().main(["--set", "confirmation", "--bundle", str(path), "--database",
+                         str(populated), "--ledger", str(ledger)])
+    assert rc != 0 and why in capsys.readouterr().out
+    assert not ledger.exists()

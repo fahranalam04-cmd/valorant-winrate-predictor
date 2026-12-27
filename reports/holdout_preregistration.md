@@ -592,3 +592,13 @@ fewer than the 21 the gate requires, so both SEs are rough; these are
 training-path features; and this is confirmation, not the headline, which
 remains the prospective set. The confirmation set is now spent for this epoch.
 Full output: `D:/valwr/models-epoch1/holdout-look/paired_confirmation.out`.
+
+## Deviation: no production retrain (noted 2026-12-27)
+
+This document said a CONFIRMED model would replace the shipped one through a
+production retrain that is gated again. That did not happen. The confirmed
+bundle itself was installed, byte for byte, by `tools/promote_model.py`, so the
+model that ships is exactly the one that was gated and scored, trained through
+`TRAIN_END`. The model it replaced (`5180dc10`) was also not the incumbent the
+gate and this look compared against (`480cfb53`): the incumbent was the same
+feature set retrained through the same date, to make the comparison fair.

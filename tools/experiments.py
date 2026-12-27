@@ -286,7 +286,8 @@ def main(argv=None) -> int:
           f"| holdout {(df['slice'] == 'holdout').sum():,} (never read)")
 
     # --- the incumbent, and the noise floor it is judged against -----
-    # The incumbent is the shipped fit: symmetric, no intercept, no centring.
+    # The incumbent is the shipped learner (symmetric, no intercept, no centring)
+    # on the base v1 features. The live model also has the rank features.
     inc = fit_logistic(Xtr, ytr)
     p_inc = inc.predict_proba(Xva)[:, 1]
     se = evaluate.log_loss_standard_error(yva, p_inc)

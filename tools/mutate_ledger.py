@@ -274,8 +274,8 @@ MUTATIONS: dict[str, tuple[str, str, str, str]] = {
            'if r["party_id"]) / 5}',
            "a candidate column reads the target roster's party ids again"),
     "P2a": ("valwr/model/train.py",
-            "                 or args.reports or args.models_dir)",
-            "                 or args.models_dir)",
+            "                 or args.reports or args.models_dir or args.allow_code_drift\n",
+            "                 or args.models_dir or args.allow_code_drift\n",
             "--reports alone no longer marks a trial run"),
     "P2b": ("valwr/model/train.py",
             '           else models_out / "reports" if trial else REPORTS)',
@@ -801,7 +801,10 @@ def remove_copy(tree: Path) -> None:
     def force(func, path, _exc):
         os.chmod(path, stat.S_IWRITE)
         func(path)
-    shutil.rmtree(check_tree(tree), onexc=force)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(check_tree(tree), onexc=force)
+    else:
+        shutil.rmtree(check_tree(tree), onerror=force)
 
 
 def git_checkout(tree: Path) -> None:

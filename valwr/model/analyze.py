@@ -17,6 +17,7 @@ regression was what ran.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -130,9 +131,83 @@ def stamp(bundle: dict, n_test: int) -> str:
                        "n_test": n_test}, sort_keys=True)
 
 
+INK, GRID, ACCENT, COOL = "#1d2733", "#d9dee5", "#c8453b", "#3f6fb5"
+
+
+def draw_reliability(plt, rel, n_test: int, shipped: str, meta: dict, p=None) -> None:
+    """reliability.png. With the predictions `p`, their histogram goes under it."""
+    if p is None:
+        fig, ax = plt.subplots(figsize=(6, 4.9), dpi=150)
+        axes = (ax,)
+    else:
+        fig, axes = plt.subplots(
+            2, 1, figsize=(6, 6.4), dpi=150, sharex=True,
+            gridspec_kw={"height_ratios": [3.2, 1], "hspace": 0.08})
+        ax = axes[0]
+    xs, obs, ns = (np.array([r[i] for r in rel]) for i in range(3))
+    half = 1.96 * np.sqrt(np.clip(obs * (1 - obs), 1e-9, None) / ns)
+    lo = min(xs.min(), (obs - half).min()) - 0.02
+    hi = max(xs.max(), (obs + half).max()) + 0.02
+    ax.plot([lo, hi], [lo, hi], "--", color="#8a94a0", lw=1,
+            label="perfectly calibrated")
+    ax.errorbar(xs, obs, yerr=half, fmt="o-", color=ACCENT, ecolor=ACCENT,
+                elinewidth=1, capsize=3, lw=1.6, ms=5,
+                label="observed, with 95% interval")
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_ylabel("how often that team actually won", color=INK)
+    ax.set_title(f"Calibration on {n_test:,} held-out matches\n"
+                 f"{shipped}; each point is {ns.min():,}-{ns.max():,} matches",
+                 fontsize=10, color=INK)
+    ax.legend(frameon=False, fontsize=8, loc="upper left")
+    ax.grid(color=GRID, lw=0.6)
+    if p is not None:
+        # The histogram shares the diagram's x-axis so the two line up, which
+        # crops the tails. Say how many predictions that hides rather than let
+        # the crop pass as the whole distribution.
+        hist = axes[1]
+        hist.hist(p, bins=30, range=(lo, hi), color=COOL, alpha=0.85)
+        beyond = int(((p < lo) | (p > hi)).sum())
+        if beyond:
+            hist.text(0.99, 0.92, f"{beyond:,} predictions fall outside this range",
+                      transform=hist.transAxes, ha="right", va="top", fontsize=7,
+                      color=INK)
+        hist.set_yticks([])
+        hist.set_ylabel("matches", color=INK, fontsize=8)
+    axes[-1].set_xlabel("predicted win probability", color=INK)
+    for a in axes:
+        for side in ("top", "right"):
+            a.spines[side].set_visible(False)
+    fig.savefig(REPORTS / "reliability.png", bbox_inches="tight", metadata=meta)
+    plt.close(fig)
+    print(f"\n  wrote {REPORTS / 'reliability.png'}")
+
+
+def calibration_from_results() -> int:
+    """Redraw reliability.png for the shipped model from what training recorded.
+    Reads reports/ only, so it works when the feature matrix is another model's."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from valwr.model import manifest
+    res = json.loads((REPORTS / "results.json").read_text(encoding="utf-8"))
+    entry = ((manifest.load() or {}).get("artifacts") or {}).get("model.joblib") or {}
+    row = next(r for r in res["results"] if r["name"] == res["shipped"])
+    if abs((entry.get("test") or {}).get("log_loss", 0) - row["log_loss"]) > 5e-6:
+        print("  results.json does not describe the model in the manifest")
+        return 1
+    bundle = {"best": res["shipped"], "norms_as_of": entry.get("norms_as_of")}
+    draw_reliability(plt, res["reliability"], res["n_test"], res["shipped"],
+                     {STAMP_KEY: stamp(bundle, res["n_test"])})
+    return 0
+
+
 def main(argv=None) -> int:
     import joblib
 
+    if "--calibration" in (sys.argv[1:] if argv is None else argv):
+        return calibration_from_results()
     s = config.load(require_key=False)
     conn = open_development(s.database_path)
     bundle_path = s.models_path / "model.joblib"
@@ -237,49 +312,9 @@ def main(argv=None) -> int:
 
     meta = {STAMP_KEY: stamp(bundle, len(te))}
     REPORTS.mkdir(exist_ok=True)
-    ink, grid, accent, cool = "#1d2733", "#d9dee5", "#c8453b", "#3f6fb5"
+    ink, grid, cool = INK, GRID, COOL
 
-    # --- reliability diagram ------------------------------------------
-    fig, (ax, hist) = plt.subplots(
-        2, 1, figsize=(6, 6.4), dpi=150, sharex=True,
-        gridspec_kw={"height_ratios": [3.2, 1], "hspace": 0.08})
-    xs = np.array([r[0] for r in rel])
-    obs = np.array([r[1] for r in rel])
-    ns = np.array([r[2] for r in rel])
-    half = 1.96 * np.sqrt(np.clip(obs * (1 - obs), 1e-9, None) / ns)
-    lo = min(xs.min(), (obs - half).min()) - 0.02
-    hi = max(xs.max(), (obs + half).max()) + 0.02
-    ax.plot([lo, hi], [lo, hi], "--", color="#8a94a0", lw=1,
-            label="perfectly calibrated")
-    ax.errorbar(xs, obs, yerr=half, fmt="o-", color=accent, ecolor=accent,
-                elinewidth=1, capsize=3, lw=1.6, ms=5,
-                label="observed, with 95% interval")
-    ax.set_xlim(lo, hi)
-    ax.set_ylim(lo, hi)
-    ax.set_ylabel("how often that team actually won", color=ink)
-    ax.set_title(f"Calibration on {len(te):,} held-out matches\n"
-                 f"{shipped}; each point is {ns.min():,}-{ns.max():,} matches",
-                 fontsize=10, color=ink)
-    ax.legend(frameon=False, fontsize=8, loc="upper left")
-    ax.grid(color=grid, lw=0.6)
-    # The histogram shares the diagram's x-axis so the two line up, which
-    # crops the tails. Say how many predictions that hides rather than let
-    # the crop pass as the whole distribution.
-    hist.hist(p, bins=30, range=(lo, hi), color=cool, alpha=0.85)
-    beyond = int(((p < lo) | (p > hi)).sum())
-    if beyond:
-        hist.text(0.99, 0.92, f"{beyond:,} predictions fall outside this range",
-                  transform=hist.transAxes, ha="right", va="top", fontsize=7,
-                  color=ink)
-    hist.set_yticks([])
-    hist.set_xlabel("predicted win probability", color=ink)
-    hist.set_ylabel("matches", color=ink, fontsize=8)
-    for a in (ax, hist):
-        for side in ("top", "right"):
-            a.spines[side].set_visible(False)
-    fig.savefig(REPORTS / "reliability.png", bbox_inches="tight", metadata=meta)
-    plt.close(fig)
-    print(f"\n  wrote {REPORTS / 'reliability.png'}")
+    draw_reliability(plt, rel, len(te), shipped, meta, p)
 
     # --- what the model relies on ----------------------------------------
     top = imp.head(15).iloc[::-1]

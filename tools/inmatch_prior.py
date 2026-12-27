@@ -36,17 +36,19 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=OUT)
     ap.add_argument("--arm", choices=sorted(ARMS), default=None,
                     help="fold scheme of PREREGISTRATION addendum 1 (default: prior.SCHEME)")
+    ap.add_argument("--parts", type=Path, default=prior.WORK_DIR / "c1-parts",
+                    help="the build step's folder, which the table step reads")
     args = ap.parse_args(argv)
     scheme = ARMS[args.arm] if args.arm else prior.SCHEME
     t0 = time.time()
     if args.step == "build":
-        prior.build_train_features(log=_log)
+        prior.build_train_features(args.parts, log=_log)
     elif args.step == "manifest":
         cmd = "tools/inmatch_prior.py table" + (f" --arm {args.arm}" if args.arm else "")
-        _log(f"wrote {prior.write_manifest(args.out, cmd, scheme)}")
+        _log(f"wrote {prior.write_manifest(args.out, cmd, scheme, rebuilt=False)}")
     else:
         mi = split.load("match_index", columns=["started_at"])
-        table = prior.prior_table(mi, cutoffs=scheme["cutoffs"], min_fit=scheme["min_fit"],
+        table = prior.prior_table(mi, args.parts, cutoffs=scheme["cutoffs"], min_fit=scheme["min_fit"],
                                   gap=scheme["gap"], log=_log)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         table.to_parquet(args.out, index=False)
@@ -55,8 +57,9 @@ def main(argv=None) -> int:
         cmd = " ".join(["tools/inmatch_prior.py", *(argv or sys.argv[1:])])
         _log(f"wrote {prior.write_manifest(args.out, cmd, scheme)}")
     import psutil
+    mem = psutil.Process().memory_info()            # peak_wset is Windows only
     _log(f"done in {(time.time() - t0) / 60:.1f} min; peak working set "
-         f"{psutil.Process().memory_info().peak_wset / 2**30:.2f} GB")
+         f"{getattr(mem, 'peak_wset', mem.rss) / 2**30:.2f} GB")
     return 0
 
 

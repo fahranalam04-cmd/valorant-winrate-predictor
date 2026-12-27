@@ -12,7 +12,7 @@ FIRING: the guard is failing now. partial: the guard misses part of the failure.
 
 ### partial
 
-| ID | What went wrong | Guard | Runs in | Mutation-verified  What is not covered / what is firing |
+| ID | What went wrong | Guard | Runs in | Mutation-verified | What is not covered / what is firing |
 |---|---|---|---|---|---|
 | F12 | The first rating-vs-ACS table came from 5,680 rows (reliability 0.59, +0.345 edge over ACS); at 100x the data reliability was 0.54 and the edge vanished, so small-sample noise was written up as a finding. | `test/test_audit_claims.py::test_the_audit_catches_a_win_claimed_on_a_small_sample` | pytest | no | The claim-size check flags only samples under 2,000 next to a winning verb. This failure's 5,680 rows with reliability 0.59 would pass it; nothing checks a finding's reliability or re-measures it at larger n. |
 | F15 | A coverage-gradient effect (AUC rising with player coverage) was reported twice, then tempered, then withdrawn when the rating fix made it non-monotonic with overlapping intervals. | `test/test_audit_claims.py::test_the_audit_catches_a_win_claimed_under_two_standard_errors` | pytest | no | The check catches a win stated in standard errors under 2. The coverage gradient was claimed as a trend (AUC rising with coverage) with no SE gap and no winning verb, which passes; non-monotonic, overlapping intervals are not detected. |

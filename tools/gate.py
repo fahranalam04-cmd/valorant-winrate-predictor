@@ -379,7 +379,8 @@ def _commit() -> str | None:
         return None
 
 
-def record_run(ledger: Path, cand_path, inc_path, verdict: str, reqs) -> int:
+def record_run(ledger: Path, cand_path, inc_path, verdict: str, reqs,
+               settings: dict | None = None) -> int:
     """Append one gate run; return how many runs this incumbent has faced.
     A bundle that cannot be read is recorded with a null hash, not skipped."""
     def sha(path):
@@ -396,6 +397,7 @@ def record_run(ledger: Path, cand_path, inc_path, verdict: str, reqs) -> int:
                                   **({"numbers": r.numbers}
                                      if getattr(r, "numbers", None) else {})}
                          for r in reqs},
+        **({"settings": settings} if settings else {}),
     }
     ledger.parent.mkdir(parents=True, exist_ok=True)
     prior = [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines()
@@ -432,6 +434,7 @@ def main(argv=None) -> int:
     matrix = Path(args.matrix) if args.matrix else (
         config.load(require_key=False).database_path.parent / "features.parquet")
     inc_matrix = Path(args.incumbent_matrix) if args.incumbent_matrix else matrix
+    used = {"draws": args.draws, "boot": args.boot}
     # Every attempt reaches the ledger, an attempt that crashed included.
     try:
         cand, inc = joblib.load(args.candidate), joblib.load(args.incumbent)
@@ -440,18 +443,20 @@ def main(argv=None) -> int:
             inc_df, inc_meta = fb.read_matrix(inc_matrix, expect=fb.expect_for_bundle(inc))
         except fb.MatrixMismatch as e:
             reqs = [Requirement("matrix", "FAIL", str(e))]
-            n = record_run(ledger, args.candidate, args.incumbent, "FAIL", reqs)
+            n = record_run(ledger, args.candidate, args.incumbent, "FAIL", reqs, used)
             print(f"  FAIL  matrix   {e}\n  (attempt {n} against this incumbent)")
             return 1
         reqs = evaluate_gate(cand, inc, cand_df, cand_meta, inc_df, inc_meta,
                              draws=args.draws, boot=args.boot)
     except Exception as e:
         record_run(ledger, args.candidate, args.incumbent, "error",
-                   [Requirement("error", "FAIL", f"{type(e).__name__}: {e}")])
+                   [Requirement("error", "FAIL", f"{type(e).__name__}: {e}")], used)
         raise
     failed = [r.name for r in reqs if not r.ok]
+    if len({fb.code_digest(), cand_meta.get("code_digest"), inc_meta.get("code_digest")}) > 1:
+        print("  NOTE: a matrix was built by other feature code than the current one")
     verdict = "FAIL" if failed else "PASS"
-    n = record_run(ledger, args.candidate, args.incumbent, verdict, reqs)
+    n = record_run(ledger, args.candidate, args.incumbent, verdict, reqs, used)
     print(f"\n  candidate {cand.get('best')!r} (norms {cand.get('norms_as_of')}) "
           f"vs incumbent {inc.get('best')!r} (norms {inc.get('norms_as_of')})\n")
     for r in reqs:

@@ -66,20 +66,21 @@ def _conn():
     return open_development(config.load(require_key=False).database_path)
 
 
-def build_train_features(out: Path = WORK_DIR, *, log=print) -> Path:
+def build_train_features(parts: Path = WORK_DIR / "c1-parts", *, log=print) -> Path:
     """v1 pre-match features of every train-slice match, norms as of C1.
 
     Chunked and resumable: one parquet part per CHUNK target matches under
-    out/c1-parts/. Returns that directory."""
+    `parts`. Returns that directory."""
     from valwr.features import build as fb
 
-    parts = Path(out) / "c1-parts"
+    parts = Path(parts)
     parts.mkdir(parents=True, exist_ok=True)
     conn = _conn()
     prepared = fb.prepare(conn, norms_as_of=C1, verbose=True)
     matches, norms, prior_rate, roles = prepared
     matches = [m for m in matches if m["started_at"] < TRAIN_END]
     log(f"{len(matches):,} train-slice target matches; norms as of {C1}")
+    _same_targets(parts, [m["match_id"] for m in matches])
     t0 = time.time()
     for i, lo in enumerate(range(0, len(matches), CHUNK)):
         path = parts / f"part-{i:03d}.parquet"
@@ -104,6 +105,25 @@ def build_train_features(out: Path = WORK_DIR, *, log=print) -> Path:
     return parts
 
 
+def _same_targets(parts: Path, ids: list[str]) -> None:
+    """Refuse to resume parts cut from another match list. A part is a position
+    range in that list, so matches added since would fall inside finished parts
+    and be skipped, silently getting the no-information prior."""
+    import hashlib
+    path = parts / "_TARGETS.json"
+    now = {"n": len(ids), "sha256": hashlib.sha256("\n".join(ids).encode()).hexdigest()}
+    if path.exists():
+        was = json.loads(path.read_text())
+    elif any(parts.glob("part-*.parquet")):
+        was = None                                  # older parts: list not recorded
+    else:
+        path.write_text(json.dumps(now))
+        return
+    if was != now:
+        raise RuntimeError(f"{parts} was built from another match list ({was}, now "
+                           f"{now}); build into a new folder with --parts")
+
+
 def _fit_predict(train: pd.DataFrame, rows: pd.DataFrame) -> np.ndarray:
     from valwr.model.train import fit_logistic
     cols = [c for c in train.columns if c.startswith("d_") and train[c].nunique() > 1]
@@ -114,6 +134,12 @@ def _fit_predict(train: pd.DataFrame, rows: pd.DataFrame) -> np.ndarray:
 
 def _read_parts(parts: Path) -> pd.DataFrame:
     files = sorted(parts.glob("part-*.parquet"))
+    done = parts / "_DONE.json"
+    if not done.exists():
+        raise RuntimeError(f"{parts} is unfinished; run the build step again")
+    want = -(-json.loads(done.read_text())["n_targets"] // CHUNK)
+    if len(files) != want:
+        raise RuntimeError(f"{parts} holds {len(files)} parts, expected {want}")
     df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
     df = df.dropna(subset=["target"]).sort_values("started_at", kind="stable")
     return df.drop_duplicates("match_id", keep="first").reset_index(drop=True)
@@ -187,10 +213,13 @@ def prior_table(match_index: pd.DataFrame, parts: Path = WORK_DIR / "c1-parts",
     return table[["match_id", "p", "fitted_through", "source"]]
 
 
-def write_manifest(table_path: Path, command: str, scheme: dict | None = None) -> Path:
+def write_manifest(table_path: Path, command: str, scheme: dict | None = None,
+                   rebuilt: bool = True) -> Path:
     """<table stem>.manifest.json beside the table: the producing command, the
     commit, the table's sha256, and each fold's fitted-through boundary (the
-    gate's prior contract). Checks one prior per match, strictly in (0, 1)."""
+    gate's prior contract). Checks one prior per match, strictly in (0, 1).
+    `rebuilt=False` (the manifest step) says the table was already there: the
+    commit is the one that described it, not the one that built it."""
     import hashlib
     import subprocess
     table_path = Path(table_path)
@@ -201,10 +230,12 @@ def write_manifest(table_path: Path, command: str, scheme: dict | None = None) -
     root = me.parents[2]
     code = [me, root / "tools" / "inmatch_prior.py"]
     rel = [c.relative_to(root).as_posix() for c in code]
+    # Everything that computes the numbers, for the dirty flag.
+    computes = [*rel, "valwr/features", "valwr/rating", "valwr/store", "valwr/model"]
 
     def git(*a):
         return subprocess.run(["git", *a], cwd=root, capture_output=True,
-                              text=True).stdout.strip()
+                              text=True, check=True).stdout.strip()
     folds = (t.groupby("source")
              .agg(fitted_through=("fitted_through", "max"),
                   fitted_through_min=("fitted_through", "min"), n=("match_id", "size"))
@@ -229,7 +260,8 @@ def write_manifest(table_path: Path, command: str, scheme: dict | None = None) -
            "sha256": hashlib.sha256(table_path.read_bytes()).hexdigest(),
            "command": f".venv/Scripts/python.exe {command}",
            "commit": git("rev-parse", "HEAD"),
-           "dirty": bool(git("status", "--porcelain", "--", *rel)),
+           "table_rebuilt": rebuilt,
+           "dirty": bool(git("status", "--porcelain", "--", *computes)),
            "code_note": "if dirty, the producing code is uncommitted; its sha256 follow",
            "code_sha256": {r: hashlib.sha256(c.read_bytes()).hexdigest()
                            for r, c in zip(rel, code)},

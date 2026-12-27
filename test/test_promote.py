@@ -78,13 +78,14 @@ def env(tmp_path):
     gate = reports / "gate_ledger.jsonl"
     holdout.write_text("\n".join(json.dumps(r) for r in [
         {"kind": "look", "look": 2, "look_id": "L2", "candidate": {"sha256": sha},
-         "incumbent": {"sha256": "inc"}},
+         "incumbent": {"sha256": _sha(b"the old shipped bytes")}},
         {"kind": "result", "look": 2, "verdict": "CONFIRMED", "set": "confirmation",
          "confirm_rule": "gain-over-2se",
          "candidate": {"n": 9, "auc": 0.553, "log_loss": 0.689, "accuracy": 0.538},
          "incumbent": {"n": 9, "auc": 0.546, "log_loss": 0.690, "accuracy": 0.530}},
     ]) + "\n")
     gate.write_text(json.dumps({"candidate_sha256": sha, "verdict": "PASS",
+                                "incumbent_sha256": _sha(b"the old shipped bytes"),
                                 "timestamp": "t"}) + "\n")
     return {"tmp": tmp_path, "source": source, "sha": sha, "models": models,
             "manifest": man, "holdout": holdout, "gate": gate,
@@ -161,7 +162,7 @@ def test_refuses_a_look_that_scored_other_bytes(env):
 def test_refuses_without_a_gate_pass(env):
     env["gate"].write_text(json.dumps({"candidate_sha256": env["sha"],
                                        "verdict": "FAIL"}) + "\n")
-    with pytest.raises(P.Refused, match="no PASS"):
+    with pytest.raises(P.Refused, match="not a PASS"):
         _run(env)
     _untouched(env)
 
@@ -194,7 +195,18 @@ def test_refuses_results_that_are_not_this_bundles(env):
     with pytest.raises(P.Refused, match="not this bundle's results"):
         _run(env, results=other, results_dest=dest)
     _untouched(env)
-    other.write_text(json.dumps({"shipped": "logistic regression", "n_test": 7}))
+    cols = len(_bundle()["columns"])
+
+    def results(auc, n_features=cols):
+        other.write_text(json.dumps({
+            "shipped": "logistic regression", "n_test": 7, "n_features": n_features,
+            "results": [{"name": "logistic regression", "auc": auc, "log_loss": 0.69}]}))
+    for wrong in ({"auc": 0.99}, {"auc": 0.55, "n_features": 999}):   # another candidate's
+        results(**wrong)
+        with pytest.raises(P.Refused, match="not this bundle's results"):
+            _run(env, results=other, results_dest=dest)
+        _untouched(env)
+    results(0.55)
     _run(env, results=other, results_dest=dest)
     assert json.loads(dest.read_text())["n_test"] == 7
 
@@ -296,3 +308,81 @@ def test_status_cli_needs_no_promotion_arguments_and_changes_nothing(env):
     assert {p.name: p.read_bytes() for p in env["models"].iterdir()} == before
     with pytest.raises(SystemExit):
         P.main(["--models-dir", str(env["models"])])      # a promotion, half-asked
+
+
+def test_refuses_evidence_about_a_model_that_is_not_the_installed_one(env):
+    (env["models"] / "model.joblib").write_bytes(b"promoted since")
+    with pytest.raises(P.Refused, match="--replaces"):
+        _run(env)
+    _run(env, replaces=_sha(b"promoted since"))
+    built = json.loads(env["manifest"].read_text())["built"]
+    assert built["replaces_on_purpose"] == built["replaced_sha256"] == _sha(b"promoted since")
+
+
+def test_a_later_gate_fail_outranks_an_earlier_pass(env):
+    with open(env["gate"], "a") as f:
+        f.write(json.dumps({"candidate_sha256": env["sha"], "verdict": "FAIL"}) + "\n")
+    with pytest.raises(P.Refused, match="not a PASS"):
+        _run(env)
+    _untouched(env)
+
+
+def test_a_promotion_stopped_after_the_install_can_be_finished(env, monkeypatch):
+    def stop(*a):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(P, "manifest_entry", stop)
+        with pytest.raises(KeyboardInterrupt):
+            _run(env)
+    assert _sha((env["models"] / "model.joblib").read_bytes()) == env["sha"]
+    _run(env)
+    built = json.loads(env["manifest"].read_text())["built"]
+    assert built["by"] == "tools/promote_model.py"
+    assert built["replaced_sha256"] == _sha(b"the old shipped bytes")
+    assert (env["backup"] / "model.joblib").read_bytes() == b"the old shipped bytes"
+
+
+def test_a_plain_retrain_may_not_replace_a_promoted_model(env, monkeypatch, capsys):
+    from valwr.model import manifest as M, train
+    assert M.replacing_promoted(env["models"], env["manifest"]) is None    # not promoted
+    _run(env)
+    before = (env["models"] / "model.joblib").read_bytes()
+    monkeypatch.setattr(M, "PATH", env["manifest"])
+    monkeypatch.setenv("MODELS_PATH", str(env["models"]))
+    monkeypatch.setenv("DATABASE_PATH", str(env["tmp"] / "none.db"))
+    assert train.main(["--rebuild"]) == 2
+    spec = importlib.util.spec_from_file_location("rebuild", ROOT / "tools" / "rebuild.py")
+    rebuild = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rebuild)
+    ran = []
+    assert rebuild.run(env["models"], env["tmp"] / "none.db", manifest_path=env["manifest"],
+                       runner=lambda cmd, cwd=None: ran.append(cmd)) == 2
+    assert not ran and "REFUSED" in capsys.readouterr().out
+    assert (env["models"] / "model.joblib").read_bytes() == before
+
+
+def test_repeating_a_finished_promotion_changes_nothing(env):
+    _run(env)
+    before = env["manifest"].read_bytes()
+    with pytest.raises(P.Refused, match="already this promoted model"):
+        _run(env, today="2027-01-01")
+    assert env["manifest"].read_bytes() == before
+
+
+def test_a_first_promotion_stopped_half_way_blocks_a_retrain_and_can_be_finished(
+        env, monkeypatch):
+    from valwr.model import manifest as M
+    (env["models"] / "model.joblib").unlink()
+    env["manifest"].unlink()
+
+    def stop(*a):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(P, "manifest_entry", stop)
+        with pytest.raises(KeyboardInterrupt):
+            _run(env)
+    assert "interrupted" in M.replacing_promoted(env["models"], env["manifest"])
+    _run(env)
+    built = json.loads(env["manifest"].read_text())["built"]
+    assert built["replaced_sha256"] is None
+    assert not (env["models"] / M.PROMOTING).exists()

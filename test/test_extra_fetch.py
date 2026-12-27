@@ -801,3 +801,39 @@ def test_a_failed_refetch_keeps_the_earlier_body_readable(tmp_path):
     rec = store.done()["stored:p0"]
     assert rec["status"] == "not_found" and rec["previous_ok"]["cut"] == t1
     assert [r["started_at"] for r in iter_items(store, "stored") if r["puuid"] == "p0"] == [t1 - DAY]
+
+
+def test_a_record_written_after_a_torn_line_survives(tmp_path):
+    store = Store(tmp_path)
+    store.record_ok("mmr", "pA", history("mmr", "pA"), TRAIN_END, "/x", {})
+    with open(store.checkpoint, "a", encoding="utf-8") as fh:
+        fh.write('{"key": "stored:pA", "kind": "stored", "sta')
+    store.record_ok("mmr", "pB", history("mmr", "pB"), TRAIN_END, "/x", {})
+    assert set(store.done()) == {"mmr:pA", "mmr:pB"}
+
+
+def test_a_plan_written_but_never_queued_can_be_queued(tmp_path):
+    store, plan = Store(tmp_path), {"kind": "train", "lobbies": [], "created_at": 2}
+    (tmp_path / "plan-x.json").write_text(json.dumps({**plan, "created_at": 1}), encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        store.append_plan("plan-x.json", {**plan, "other": 1})
+    store.append_plan("plan-x.json", plan)
+    assert store.queue()["plans"] == ["plan-x.json"]
+    with pytest.raises(FileExistsError):
+        store.append_plan("plan-x.json", plan)
+
+
+@pytest.mark.parametrize("code, out", [(1, ""), (0, ""), (0, "999999\t1\tpython other.py\n")],
+                         ids=["failed", "empty", "without this process"])
+def test_an_unreadable_process_list_is_not_an_empty_one(monkeypatch, code, out):
+    monkeypatch.setattr(guards.subprocess, "run", lambda *a, **k:
+                        guards.subprocess.CompletedProcess(a, code, out, ""))
+    with pytest.raises(guards.NotAllowed, match="could not list"):
+        guards.list_python_processes()
+
+
+def test_the_watchdog_is_not_a_fetcher_but_its_crawler_is():
+    P = guards.Proc
+    found = guards.other_fetchers([P(20, 1, "python -m valwr.collect.watchdog"),
+                                   P(21, 20, "python -m valwr.collect.supervise")], 11, 10)
+    assert [p.pid for p in found] == [21]

@@ -6,6 +6,8 @@ database or the extraction.
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -542,6 +544,7 @@ def _fake_parts(tmp_path, rng):
     parts = tmp_path / "parts"
     parts.mkdir()
     df.to_parquet(parts / "part-000.parquet")
+    (parts / "_DONE.json").write_text('{"n_targets": 3000}')
     return df, parts
 
 
@@ -595,6 +598,7 @@ def test_every_prior_is_fitted_only_on_earlier_matches(tmp_path, monkeypatch, sc
     parts2 = tmp_path / "parts2"
     parts2.mkdir()
     df2.to_parquet(parts2 / "part-000.parquet")
+    (parts2 / "_DONE.json").write_text('{"n_targets": 3000}')
     t2 = table_of(parts2).set_index("match_id")
     assert np.array_equal(t1.loc[fold, "p"].to_numpy(), t2.loc[fold, "p"].to_numpy())
     # The validation/dev-test prior: flipping every committed-matrix outcome
@@ -647,7 +651,12 @@ def test_candidate_fit_reads_nothing_from_disk_and_follows_its_inputs(world, mon
 
     def refuse(*a, **k):
         raise AssertionError("fit() touched the disk")
-    monkeypatch.setattr(builtins, "open", refuse)
+    real_open = builtins.open
+
+    def only_linux_library_list(file, *a, **k):
+        # threadpoolctl looks there for the loaded maths libraries; not a data file
+        return real_open(file, *a, **k) if file == "/proc/self/maps" else refuse()
+    monkeypatch.setattr(builtins, "open", only_linux_library_list)
     monkeypatch.setattr(pickle, "load", refuse)
     monkeypatch.setattr(pd, "read_parquet", refuse)
     sentinel = object()
@@ -784,3 +793,26 @@ def test_the_real_candidate_modules_pass_the_gates_contract_on_synthetic_data(
     failed = {n: got[n].detail for n in DRY_MUST_NOT_FAIL if not got[n].ok}
     assert not failed, failed
     assert not (tmp_path / "ledger.jsonl").exists()
+
+
+def test_prior_parts_are_never_reused_for_another_match_list(tmp_path):
+    prior._same_targets(tmp_path, ["a", "b"])
+    prior._same_targets(tmp_path, ["a", "b"])                   # a plain resume
+    with pytest.raises(RuntimeError, match="another match list"):
+        prior._same_targets(tmp_path, ["a", "new", "b"])
+    (tmp_path / "_TARGETS.json").unlink()
+    (tmp_path / "part-000.parquet").write_bytes(b"")
+    with pytest.raises(RuntimeError, match="another match list"):
+        prior._same_targets(tmp_path, ["a", "b"])               # parts of unknown origin
+
+
+def test_an_unfinished_prior_build_is_not_read(tmp_path):
+    row = pd.DataFrame({"match_id": ["a"], "started_at": [1], "target": [1.0]})
+    row.to_parquet(tmp_path / "part-000.parquet")
+    with pytest.raises(RuntimeError, match="unfinished"):
+        prior._read_parts(tmp_path)
+    (tmp_path / "_DONE.json").write_text(json.dumps({"n_targets": prior.CHUNK + 1}))
+    with pytest.raises(RuntimeError, match="expected 2"):
+        prior._read_parts(tmp_path)
+    (tmp_path / "_DONE.json").write_text(json.dumps({"n_targets": prior.CHUNK}))
+    assert list(prior._read_parts(tmp_path)["match_id"]) == ["a"]

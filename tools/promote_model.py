@@ -17,7 +17,8 @@ purpose, and only with the exact bytes that were confirmed. It refuses unless
 - the source file's sha256 is the one given on the command line;
 - the holdout ledger has look `--confirmed-by` scoring a candidate with that
   sha256, and a CONFIRMED result for that look;
-- the gate ledger has a PASS line for that sha256;
+- the gate ledger's newest verdict for that sha256 is a PASS;
+- both compared it with the model now installed (or --replaces names that model);
 - the live path can serve the bundle: `serving.servable`, the inputs
   `predict.predict` reads, every column one `build_match` emits for its
   feature set (both the live path and serving read a missing column as 0.0
@@ -88,10 +89,23 @@ def holdout_evidence(ledger: Path, look: int, want_sha: str) -> dict:
 
 def gate_evidence(ledger: Path, want_sha: str) -> dict:
     passed = [r for r in _jsonl(ledger)
-              if r.get("candidate_sha256") == want_sha and r.get("verdict") == "PASS"]
-    if not passed:
-        raise Refused(f"the gate ledger has no PASS for {want_sha}")
+              if r.get("candidate_sha256") == want_sha
+              and r.get("verdict") in ("PASS", "FAIL")]
+    if not passed or passed[-1]["verdict"] != "PASS":
+        raise Refused(f"the gate ledger's newest verdict for {want_sha} is not a PASS")
     return passed[-1]
+
+
+def check_replaces(installed: str | None, evidence: dict, replaces: str | None) -> None:
+    """Refused unless the gate and the holdout compared the candidate with the
+    model being replaced, or `replaces` names that model on purpose."""
+    judged = {(evidence["holdout"]["look"].get("incumbent") or {}).get("sha256"),
+              evidence["gate"].get("incumbent_sha256")}
+    if installed is None or judged == {installed} or replaces == installed:
+        return
+    raise Refused(f"the evidence compared this candidate with {sorted(map(str, judged))}, but "
+                  f"the installed model is {installed}. If that is intended, pass "
+                  f"--replaces {installed}; the manifest records it")
 
 
 def check_servable(bundle: dict) -> None:
@@ -176,8 +190,10 @@ def promote(*, source: Path, want_sha: str, confirmed_by: int, models: Path,
             manifest_path: Path, backup_dir: Path, holdout_ledger: Path,
             gate_ledger: Path, results: Path | None = None,
             results_dest: Path | None = None, today: str | None = None,
-            dry_run: bool = False, log=print) -> dict:
+            replaces: str | None = None, dry_run: bool = False, log=print) -> dict:
     import joblib
+
+    from valwr.model import manifest
 
     want_sha = want_sha.lower()
     if not source.exists():
@@ -198,7 +214,12 @@ def promote(*, source: Path, want_sha: str, confirmed_by: int, models: Path,
     if results is not None:
         r = json.loads(results.read_text(encoding="utf-8"))
         tested = ((bundle.get("metrics") or {}).get(bundle["best"]) or {}).get("n")
-        if r.get("shipped") != bundle["best"] or r.get("n_test") != tested:
+        row = next((x for x in r.get("results") or [] if x.get("name") == bundle["best"]), {})
+        own = (bundle.get("metrics") or {}).get(bundle["best"]) or {}
+        same = all(row.get(k) is not None and own.get(k) is not None
+                   and abs(row[k] - own[k]) < 1e-9 for k in ("log_loss", "auc"))
+        if (r.get("shipped") != bundle["best"] or r.get("n_test") != tested
+                or r.get("n_features") != len(bundle["columns"]) or not same):
             raise Refused(f"{results} is not this bundle's results "
                           f"(ships {r.get('shipped')!r} on {r.get('n_test')}; "
                           f"bundle {bundle['best']!r} on {tested})")
@@ -206,23 +227,49 @@ def promote(*, source: Path, want_sha: str, confirmed_by: int, models: Path,
             raise Refused("--results needs a destination")
 
     target = models / "model.joblib"
-    if target.exists() and sha256(target) == want_sha:
-        log(f"  {target} already holds these bytes")
+    held = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+    described = ((held.get("artifacts") or {}).get("model.joblib") or {}).get("sha256")
+    # Installed under a manifest that says otherwise: a promotion stopped
+    # between the install and the manifest. Finish it from its own backup.
+    resumed = target.exists() and sha256(target) == want_sha
+    if resumed and described == want_sha:
+        raise Refused(f"{target} is already this promoted model; nothing to do")
+    if resumed:
+        log(f"  {target} already holds these bytes; finishing that promotion")
+        kept = backup_dir / target.name
+        before = sha256(kept) if kept.exists() else None
+    else:
+        before = sha256(target) if target.exists() else None
+    if resumed and before is None and described is not None:
+        raise Refused(f"{target} already holds these bytes, the manifest describes another "
+                      f"model, and {backup_dir} has no backup of it; give the first try's "
+                      f"--backup-dir")
+    check_replaces(before, evidence, replaces)
     if dry_run:
         log("  dry run: nothing backed up, installed or written")
         return {"dry_run": True, "evidence": evidence}
 
-    backups = {"model.joblib": back_up(target, backup_dir),
-               "model_manifest.json": back_up(manifest_path, backup_dir)}
+    def keep(src):
+        kept = backup_dir / src.name
+        if resumed and kept.exists():           # the first try's copy is the old one
+            return {"path": str(kept), "sha256": sha256(kept)}
+        if resumed and src == target:           # there was no model before
+            return None
+        return back_up(src, backup_dir)
+    backups = {"model.joblib": keep(target), "model_manifest.json": keep(manifest_path)}
     if results is not None:
-        backups["results.json"] = back_up(results_dest, backup_dir)
+        backups["results.json"] = keep(results_dest)
     log(f"  backed up to {backup_dir}")
 
     models.mkdir(parents=True, exist_ok=True)
+    marker = models / manifest.PROMOTING        # until the manifest agrees
+    marker.write_text(want_sha)
     install(source, target, want_sha)
     log(f"  installed {target} (sha256 {want_sha})")
     if results is not None:
-        shutil.copyfile(results, results_dest)
+        tmp = results_dest.with_name(results_dest.name + ".promoting")
+        shutil.copyfile(results, tmp)
+        os.replace(tmp, results_dest)
         log(f"  installed {results_dest}")
 
     old = {}
@@ -252,13 +299,17 @@ def promote(*, source: Path, want_sha: str, confirmed_by: int, models: Path,
                  "commit": gate.get("commit"),
                  "incumbent_sha256": gate.get("incumbent_sha256")},
         "backup": {k: v for k, v in backups.items() if v},
+        **({"replaces_on_purpose": replaces} if replaces else {}),
         "replaced_sha256": (backups["model.joblib"] or {}).get("sha256"),
         "indexes_built": previous,
     }
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(
+    tmp = manifest_path.with_name(manifest_path.name + ".promoting")
+    tmp.write_text(
         json.dumps({"artifacts": arts, "built": built}, indent=2, sort_keys=True)
         + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, manifest_path)
+    marker.unlink()
     log(f"  wrote {manifest_path}")
     return {"dry_run": False, "evidence": evidence, "backups": backups}
 
@@ -369,6 +420,8 @@ def main(argv=None) -> int:
                     help="this bundle's results.json, installed so the page's "
                          "track record describes the model it loads")
     ap.add_argument("--results-dest", type=Path, default=REPORTS / "results.json")
+    ap.add_argument("--replaces", help="sha256 of the installed model, when it is not "
+                                       "the one the gate and holdout compared against")
     ap.add_argument("--date", help="promotion date (default today)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -387,7 +440,7 @@ def main(argv=None) -> int:
                 holdout_ledger=args.holdout_ledger, gate_ledger=args.gate_ledger,
                 results=args.results,
                 results_dest=args.results_dest if args.results else None,
-                today=args.date, dry_run=args.dry_run)
+                today=args.date, replaces=args.replaces, dry_run=args.dry_run)
     except Refused as e:
         print(f"  REFUSED: {e}")
         return 2
