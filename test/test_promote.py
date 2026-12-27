@@ -280,7 +280,7 @@ def test_status_flags_an_index_older_than_the_norms_and_a_foreign_model(env):
     assert not s["ok"]
     assert any("before the model's norms" in p for p in s["problems"])
     (env["models"] / "model.joblib").write_bytes(b"not the promoted model")
-    with pytest.raises(Exception):          # not a joblib bundle at all
+    with pytest.raises((KeyError, IndexError, ValueError, EOFError)):  # not a bundle
         P.status(env["models"], env["manifest"], log=lambda *a: None)
     joblib.dump(_bundle(), env["models"] / "model.joblib", compress=3)
     s = P.status(env["models"], env["manifest"], log=lambda *a: None)

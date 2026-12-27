@@ -606,8 +606,8 @@
    "what": "Doc figures (test size 10,316, AUC, accuracy, rank baseline) drifted from reports after retrains; audit checked only four docs.",
    "evidence": "tools/audit.py; docs/MODEL-CHOICE.md; capability tested by test/test_audit_claims.py::test_the_audit_catches_a_stale_test_set_size_in_every_wording",
    "guard": "tools/audit.py::check_figures",
-   "status": "FIRING",
-   "firing": "check_figures raises four lines now: docs/MODEL-CHOICE.md:194 (AUC 0.560, with PR-AUC 0.562 and base rate 0.507, the previous model's figures; no single current replacement, since the promoted model scores 0.559 on test and 0.5534 on the confirmation set), and docs/INMATCH.md:610, :835 and :915 (161,374 / 8,289 / 4,000). The three INMATCH lines are not stale: they are the in-match eligible count, the inner-val match count and a block size, which the 'of N matches' wording misreads as a pre-match test-set size; a retrain will not clear them, only a rewording or a narrower audit pattern. Stale but invisible to check_figures (because a stale report still holds the figure, or because it is not prose): the README equal-rank, calibration and importance sections and their PNGs (now labelled as the previous model's), reports/metrics.json and the MODEL-CHOICE tables generated from it (10,063 test matches), the sandbox benchmark and the site/ exports.",
+   "status": "partial",
+   "uncovered": "Cleared 2026-12-27: the MODEL-CHOICE line now says it describes the previous model, the audit knows the holdout and in-match match counts, and it no longer reads INMATCH.md for pre-match test sizes, so a stale size there goes unseen. Still stale but invisible to check_figures: the README equal-rank, calibration and importance sections and their PNGs (labelled as the previous model's), reports/metrics.json and the MODEL-CHOICE tables generated from it (10,063 test matches), the sandbox benchmark and the site/ exports.",
    "enforcement": "manual audit",
    "mutation_verified": false
   },

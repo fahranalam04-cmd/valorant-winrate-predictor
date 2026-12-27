@@ -190,8 +190,9 @@ not. Three things follow:
   while its precision falls to 0.531 and its log loss gets worse. The coin flip,
   calling Blue every time, has perfect recall and the base-rate precision. High
   recall here is a symptom, not an achievement.
-- **PR-AUC's chance level is Blue's win rate, 0.507** — not 0.5 — so the shipped
-  model's 0.562 is about as far above chance as its AUC of 0.560 is.
+- **PR-AUC's chance level is Blue's win rate, 0.507** — not 0.5 — so the
+  previously shipped model's 0.562 was about as far above chance as its AUC of
+  0.560 was.
 
 Log loss decides, because the product is a probability. AUC, precision and
 recall are here for completeness, and because a reader will ask.

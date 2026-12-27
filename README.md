@@ -1,11 +1,22 @@
 # valorant-winrate-predictor
 
-Predicts each team's win probability the moment you load into a VALORANT match,
-using only what is knowable before the first round — then explains the
-prediction in plain English.
+Predicts who wins a VALORANT match: at the loading screen, from the ten
+players' histories, and round by round as the match is played. Explains the
+loading-screen prediction in plain English on a live local dashboard.
 
-> **Status: Phases 0–7 complete, with the Phase 9 backtest and write-up.** The
-> live dashboard runs against real matches, and the live path has been
+| Prediction | Accuracy on later, unseen matches | Runs live? |
+|---|---|---|
+| Loading screen, before round one | **53.8%** on 28,670 matches | Yes |
+| After 18 rounds | **81.9%** on the 27,763 matches that got that far | Not yet |
+| Averaged over every round | **72.8%** on 36,840 matches | Not yet |
+
+Matchmaking builds even teams, so the loading screen is close to a coin flip by
+design. The score then carries most of the signal: on its own it reaches 81.1%
+after 18 rounds. [How the in-match models work](#during-the-match).
+
+> **Status: Phases 0–7 complete, with the Phase 9 backtest and write-up, plus
+> in-match models that run on recorded matches.** The live dashboard runs
+> against real matches, and the live path has been
 > replayed end to end over 2,500 held-out ones, where it tracks the training
 > path to within about one standard error
 > ([docs/MODEL-CHOICE.md](docs/MODEL-CHOICE.md)). The results below are
@@ -167,6 +178,44 @@ every null result recorded rather than quietly dropped. It also has **AUC,
 PR-AUC, precision, recall and F1 for every model**, including each one tried
 and rejected, and what each model actually does.
 
+### During the match
+
+Two models predict from inside the match. Both passed a pre-registered
+acceptance gate on their first attempt, judged on 36,840 validation matches
+played after the 84,228 they were trained on.
+
+| Model | Predicts | AUC | Simplest fair baseline |
+|---|---|---|---|
+| Match winner (logistic, MA-2) | Who wins the match, at the start of each round | **0.814** | 0.811 (score, side, map and pre-match odds) |
+| Round winner (LightGBM, MB-2) | Who wins the round, every ten seconds | **0.819** | 0.798 (players alive, spike state, time) |
+
+Accuracy of the match-winner model by the number of rounds already played:
+
+| Rounds played | Model | Score alone | Matches |
+|---|---|---|---|
+| 0 | 53.1% | 50.1% | 36,840 |
+| 6 | 70.0% | 69.3% | 36,557 |
+| 12 | 76.6% | 76.4% | 36,058 |
+| **18** | **81.9%** | 81.1% | 27,763 |
+| 22 | 76.5% | 74.5% | 12,589 |
+
+It peaks and then falls because lopsided matches have ended by then, and the
+ones still going are close. When the model is at least 80% sure, which is 37% of
+rounds, it is right 90% of the time; the score alone manages the same there. So
+the honest summary is that the score does most of the work and the model adds a
+small, repeatable edge, mostly in close games.
+
+These are validation results on development data. The sealed in-match test set
+has not been opened. Regenerate the accuracy figures with
+`python tools/inmatch_accuracy.py valwr/inmatch/candidates/match_ma2.py`; the verdicts are in
+[reports/inmatch_gate_ledger.jsonl](reports/inmatch_gate_ledger.jsonl) and the
+method in [docs/INMATCH.md](docs/INMATCH.md).
+
+Both models read economy and kill data that the game client does not show
+during a match, so they run on recorded matches only. A third model (ML-1)
+needs nothing but the running score. It is built into the dashboard and
+switched off until it passes the same gate.
+
 ### It beats rank where rank tells you nothing
 
 *Not yet regenerated for the rank model. The figures in this section and the
@@ -284,6 +333,9 @@ Two optional settings in `.env` move the heavy parts elsewhere.
 which default to `models/`. Both may be absolute or relative to the repository.
 
 ### Collect a dataset
+
+Mine held 215,255 matches and 2,152,500 player records on 27 December 2026. It
+stays on my machine; only the code that collects it is here.
 
 Nothing works without match history, and there is no shipped database — it
 holds other players' statistics and is not redistributable. You build your own.
@@ -405,7 +457,7 @@ responses, which are only needed to re-parse old matches.
 ### Tests
 
 ```bash
-pytest -q                          # 690 tests; needs no .env, model or database
+pytest -q                          # 1,377 tests; needs no .env, model or database
 python tools/audit.py              # re-derives documented claims, reports drift
 ```
 
@@ -417,8 +469,8 @@ describe, and constants that have drifted apart.
 
 - **NA / PC / competitive queue only.** Regional metas differ enough that a
   model trained on one does not transfer cleanly.
-- **Pre-match data only.** No in-round or economy state; this predicts at the
-  loading screen, not during play.
+- **The live dashboard predicts at the loading screen.** The in-match models
+  run on recorded matches; the live one is off until it passes its gate.
 - **The live component only works on the machine running the game**, since it
   reads the local client API.
 - **Player data is not redistributed.** The collected database stays local and
@@ -433,6 +485,8 @@ describe, and constants that have drifted apart.
 | [DASHBOARD.md](docs/DASHBOARD.md) | Every element of the live page, and where its numbers come from |
 | [MODEL-CHOICE.md](docs/MODEL-CHOICE.md) | Every model and experiment, every metric, and why logistic regression ships |
 | [MODELING.md](docs/MODELING.md) | The prediction problem, features, leakage traps and validation protocol |
+| [INMATCH.md](docs/INMATCH.md) | The in-match models, and the gate that judges them |
+| [FAILURES.md](docs/FAILURES.md) | Every past failure, and the check that now guards against it |
 | [DATA.md](docs/DATA.md) | The database, the temporal store, and sampling |
 | [API-NOTES.md](docs/API-NOTES.md) | HenrikDev, valorant-api.com and the local client, as verified |
 | [SANDBOX.md](docs/SANDBOX.md) | Synthetic scenarios that probe the model's behaviour |

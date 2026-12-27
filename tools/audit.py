@@ -230,6 +230,14 @@ def _spellings(v: float) -> set[str]:
     return out
 
 
+def _ints(node) -> list[int]:
+    """Every match count in a report, however deep: `n` and `matches` keys."""
+    if isinstance(node, dict):
+        return [v for k, v in node.items() if k in ("n", "matches") and type(v) is int] + [
+            x for v in node.values() for x in _ints(v)]
+    return [x for v in node for x in _ints(v)] if isinstance(node, list) else []
+
+
 def report_figures() -> tuple[set[str], set[int], dict]:
     """(every spelling of every metric, every known match count, the shipped row).
 
@@ -261,6 +269,10 @@ def report_figures() -> tuple[set[str], set[int], dict]:
     model = (man.get("artifacts") or {}).get("model.joblib") or {}
     if isinstance(model.get("test", {}).get("n"), int):
         sizes.add(model["test"]["n"])
+    # The locked holdout and the in-match validation slice are other sets of
+    # matches than the training run's test slice, each with its own record.
+    for v in _ints(man) + _ints(_read_json(ROOT / "reports" / "inmatch_accuracy.json") or {}):
+        sizes.add(v)
     return spellings, sizes, shipped_row
 
 
@@ -365,6 +377,8 @@ def check_figures(rep: Report) -> None:
     for doc in figure_docs():
         if not doc.exists():
             continue
+        if doc.name == "INMATCH.md":
+            continue            # its own slices and batch sizes, not this test set
         text = doc.read_text(encoding="utf-8")
         # Matched across the whole document, not line by line: prose wraps, and
         # the stale claim this was written to catch had "on 6,132" ending one

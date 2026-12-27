@@ -1,0 +1,203 @@
+{
+ "candidate": "match_MA-2",
+ "candidate_sha256": "6cc5ad1d0f5c7e466ec57193e946f68a99134c0dcad4fb90340609ac9672e735",
+ "gate_verdict": "2026-12-18T21:11:04Z",
+ "slice": "validation (development data)",
+ "train_matches": 84228,
+ "headline_round": 18,
+ "all_rounds": {
+  "accuracy": 0.728,
+  "se": 0.0014,
+  "score_only": 0.7227,
+  "states": 766553,
+  "matches": 36840
+ },
+ "by_round": {
+  "0": {
+   "accuracy": 0.5305,
+   "se": 0.0026,
+   "score_only": 0.5008,
+   "states": 36840,
+   "matches": 36840
+  },
+  "1": {
+   "accuracy": 0.6105,
+   "se": 0.0025,
+   "score_only": 0.6103,
+   "states": 36840,
+   "matches": 36840
+  },
+  "2": {
+   "accuracy": 0.6302,
+   "se": 0.0025,
+   "score_only": 0.6216,
+   "states": 36840,
+   "matches": 36840
+  },
+  "3": {
+   "accuracy": 0.644,
+   "se": 0.0025,
+   "score_only": 0.6416,
+   "states": 36840,
+   "matches": 36840
+  },
+  "4": {
+   "accuracy": 0.6686,
+   "se": 0.0025,
+   "score_only": 0.6549,
+   "states": 36756,
+   "matches": 36756
+  },
+  "5": {
+   "accuracy": 0.6855,
+   "se": 0.0024,
+   "score_only": 0.6839,
+   "states": 36648,
+   "matches": 36648
+  },
+  "6": {
+   "accuracy": 0.6999,
+   "se": 0.0024,
+   "score_only": 0.6931,
+   "states": 36557,
+   "matches": 36557
+  },
+  "7": {
+   "accuracy": 0.7148,
+   "se": 0.0024,
+   "score_only": 0.7132,
+   "states": 36504,
+   "matches": 36504
+  },
+  "8": {
+   "accuracy": 0.7284,
+   "se": 0.0023,
+   "score_only": 0.7219,
+   "states": 36449,
+   "matches": 36449
+  },
+  "9": {
+   "accuracy": 0.74,
+   "se": 0.0023,
+   "score_only": 0.7392,
+   "states": 36399,
+   "matches": 36399
+  },
+  "10": {
+   "accuracy": 0.7503,
+   "se": 0.0023,
+   "score_only": 0.7478,
+   "states": 36361,
+   "matches": 36361
+  },
+  "11": {
+   "accuracy": 0.7606,
+   "se": 0.0022,
+   "score_only": 0.7607,
+   "states": 36336,
+   "matches": 36336
+  },
+  "12": {
+   "accuracy": 0.7658,
+   "se": 0.0022,
+   "score_only": 0.7644,
+   "states": 36058,
+   "matches": 36058
+  },
+  "13": {
+   "accuracy": 0.7838,
+   "se": 0.0022,
+   "score_only": 0.7818,
+   "states": 35721,
+   "matches": 35721
+  },
+  "14": {
+   "accuracy": 0.7928,
+   "se": 0.0022,
+   "score_only": 0.7879,
+   "states": 35159,
+   "matches": 35159
+  },
+  "15": {
+   "accuracy": 0.804,
+   "se": 0.0021,
+   "score_only": 0.8021,
+   "states": 34224,
+   "matches": 34224
+  },
+  "16": {
+   "accuracy": 0.8111,
+   "se": 0.0022,
+   "score_only": 0.8072,
+   "states": 32695,
+   "matches": 32695
+  },
+  "17": {
+   "accuracy": 0.8168,
+   "se": 0.0022,
+   "score_only": 0.8149,
+   "states": 30467,
+   "matches": 30467
+  },
+  "18": {
+   "accuracy": 0.8191,
+   "se": 0.0023,
+   "score_only": 0.8113,
+   "states": 27763,
+   "matches": 27763
+  },
+  "19": {
+   "accuracy": 0.8141,
+   "se": 0.0025,
+   "score_only": 0.8138,
+   "states": 24487,
+   "matches": 24487
+  },
+  "20": {
+   "accuracy": 0.8074,
+   "se": 0.0027,
+   "score_only": 0.7981,
+   "states": 20834,
+   "matches": 20834
+  },
+  "21": {
+   "accuracy": 0.7976,
+   "se": 0.0031,
+   "score_only": 0.7977,
+   "states": 16761,
+   "matches": 16761
+  },
+  "22": {
+   "accuracy": 0.7652,
+   "se": 0.0038,
+   "score_only": 0.7448,
+   "states": 12589,
+   "matches": 12589
+  },
+  "23": {
+   "accuracy": 0.7634,
+   "se": 0.0047,
+   "score_only": 0.7634,
+   "states": 8209,
+   "matches": 8209
+  }
+ },
+ "confident": {
+  "0.8": {
+   "accuracy": 0.896,
+   "se": 0.0015,
+   "score_only": 0.896,
+   "states": 282120,
+   "matches": 36468,
+   "share": 0.368
+  },
+  "0.9": {
+   "accuracy": 0.9513,
+   "se": 0.0013,
+   "score_only": 0.9513,
+   "states": 145329,
+   "matches": 32201,
+   "share": 0.1896
+  }
+ }
+}
