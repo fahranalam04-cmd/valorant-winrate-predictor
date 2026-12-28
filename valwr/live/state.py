@@ -24,7 +24,8 @@ from typing import Any
 from valwr import config
 from valwr.collect.client import HenrikClient
 from valwr.collect.limiter import TokenBucket
-from valwr.live import comp, lockfile, picks, predict as P, resolve as R, roster, streak
+from valwr.live import (comp, inmatch, lockfile, picks, predict as P, resolve as R,
+                        roster, score, streak)
 from valwr.live import session as S
 from valwr.rating import potential as pot
 from valwr.rating import role_score as rs
@@ -66,6 +67,10 @@ class LiveContext:
     work_since: int = 0
     # Per-match results that do not change within it (see _assemble).
     cache: dict = field(default_factory=dict)
+    # The in-match model, or None while none has passed its gate, and what
+    # this match's score changes have shown so far.
+    inmatch_model: Any = None
+    rounds: Any = field(default_factory=inmatch.Rounds)
 
     @property
     def model_name(self) -> str:
@@ -123,7 +128,8 @@ def open_context(no_fetch: bool = False,
     return LiveContext(conn=conn, bundle=bundle, index=index,
                        role_index=role_index, session=S.build(),
                        client=client, settings=settings, deadline=deadline,
-                       record=calibration.track_record(bundle))
+                       record=calibration.track_record(bundle),
+                       inmatch_model=inmatch.load(settings.models_path))
 
 
 def display_map(conn, reported: str | None) -> str | None:
@@ -378,6 +384,8 @@ def poll_once(ctx: LiveContext, on_progress=None) -> dict | None:
     if ctx.work_match != match.match_id:
         ctx.work_match, ctx.work_since = match.match_id, as_of
         ctx.work_done, ctx.work_failed, ctx.cache = set(), set(), {}
+        ctx.rounds = inmatch.Rounds()
+    _watch_score(ctx, match)
 
     def progress(res):
         # With nothing left to fetch, the final state is built the moment
@@ -408,6 +416,37 @@ def poll_once(ctx: LiveContext, on_progress=None) -> dict | None:
     ctx.work_done |= resolution.completed
     ctx.work_failed |= resolution.failed
     return _assemble(ctx, match, resolution, as_of)
+
+
+def _watch_score(ctx: LiveContext, match) -> None:
+    """Note the score, before the slow lookups, so no round goes unseen. The
+    score is an extra: without it the page is what it was, so a client that
+    will not say it is silence, not an error."""
+    if ctx.inmatch_model is None or match.phase != "coregame" \
+            or not match.is_competitive:
+        return
+    try:
+        now = score.current(lockfile.read(), ctx.session.puuid)
+        if now is not None:
+            ctx.rounds.see(now)
+    except Exception:                               # noqa: BLE001
+        pass
+
+
+def _live(ctx: LiveContext, match, prediction, own_team: str) -> dict | None:
+    if ctx.inmatch_model is None or prediction is None or match.phase != "coregame" \
+            or not match.is_competitive:
+        return None
+    try:
+        return inmatch.probability(ctx.inmatch_model, ctx.rounds, own_team,
+                                   match.map_name or "?", prediction.win_probability)
+    except Exception as e:                          # noqa: BLE001
+        # The loading screen's prediction is still good, and still to be
+        # recorded; this number going missing must not cost it.
+        if not ctx.cache.get("live_failed"):
+            ctx.cache["live_failed"] = True
+            print(f"  no live number this match ({type(e).__name__}: {e})")
+        return None
 
 
 def display_roles(conn, roles: dict[str, str]) -> dict[str, str]:
@@ -475,6 +514,9 @@ def _assemble(ctx: LiveContext, match, resolution, as_of: int) -> dict:
         "your_picks": (_your_picks(ctx, match, as_of)
                        if match.phase == "pregame" else None),
         "prediction": None,
+        # P(win) at the current score; None before the first score is seen,
+        # once the match is decided, or with no in-match model installed.
+        "live": _live(ctx, match, prediction, own_team),
     }
     if prediction is not None:
         state["prediction"] = {

@@ -30,12 +30,13 @@ sys.path.insert(0, ".")
 
 from valwr import config
 from valwr.model import split
+from valwr.model.holdout import DEVELOPMENT_END
 from valwr.rating import potential as P
 from valwr.rating import role_score as R
 from valwr.rating import roleindex, roles
 from valwr.rating.normalize import build_norms
 from valwr.rating.rating import rate_performance
-from valwr.store import schema
+from valwr.model.holdout import open_development
 
 ROOT = Path(__file__).resolve().parent.parent
 TEAM_SIZE = 5
@@ -126,7 +127,7 @@ def main(argv=None) -> int:
 
     h = _harness()
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
     b = split.compute(conn)
     norms = build_norms(conn, b.train_end)
     old = P.PerfIndex.load()
@@ -140,8 +141,8 @@ def main(argv=None) -> int:
     print(f"evaluating on the TEST period (after {b.val_end})\n")
 
     rows = conn.execute(
-        "SELECT * FROM match_players WHERE started_at >= ? AND rounds_played > 0",
-        (b.val_end,)).fetchall()
+        "SELECT * FROM match_players WHERE started_at >= ? AND started_at < ? "
+        "AND rounds_played > 0", (b.val_end, DEVELOPMENT_END)).fetchall()
     by_team = defaultdict(list)
     for r in rows:
         by_team[(r["match_id"], r["team"])].append(dict(r))

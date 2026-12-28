@@ -1,15 +1,27 @@
 # valorant-winrate-predictor
 
-Predicts each team's win probability the moment you load into a VALORANT match,
-using only what is knowable before the first round — then explains the
-prediction in plain English.
+Predicts who wins a VALORANT match: at the loading screen, from the ten
+players' histories, and round by round as the match is played. Explains the
+loading-screen prediction in plain English on a live local dashboard.
 
-> **Status: Phases 0–7 complete, with the Phase 9 backtest and write-up.** The
-> live dashboard runs against real matches, and the live path has been
+| Prediction | Accuracy on later matches | Measured on | Runs live? |
+|---|---|---|---|
+| Loading screen, before round one | **53.8%** on 28,670 matches | Locked holdout, scored once | Yes |
+| After 18 rounds | **81.9%** on the 27,763 matches that got that far | Validation data | Not yet |
+| Averaged over every round | **72.8%** on 36,840 matches | Validation data | Not yet |
+| Its surest calls, 90% or more | **95.1%** right, on 19% of rounds | Validation data | Not yet |
+
+Matchmaking builds even teams, so the loading screen is close to a coin flip by
+design. The score then carries most of the signal: on its own it reaches 81.1%
+after 18 rounds, and is just as good on the surest calls. None of these matches
+were used to train the model that predicts them. [How the in-match models work](#during-the-match).
+
+> **Status: Phases 0–7 complete, with the Phase 9 backtest and write-up, plus
+> in-match models that run on recorded matches.** The live dashboard runs
+> against real matches, and the live path has been
 > replayed end to end over 2,500 held-out ones, where it tracks the training
 > path to within about one standard error
-> ([docs/MODEL-CHOICE.md](docs/MODEL-CHOICE.md)). The results below are
-> measured on a held-out test set, not estimated. Phase 8, an LLM coaching
+> ([docs/MODEL-CHOICE.md](docs/MODEL-CHOICE.md)). Phase 8, an LLM coaching
 > layer, is not built.
 
 ![The dashboard after a match: the result, both teams side by side, and what moved the prediction](docs/images/dashboard.jpg)
@@ -83,9 +95,8 @@ rate, clutch rate, trade participation, and multi-kill rate — normalised
 *within rank band and map*, then adjusted for the average rank of the opposing
 team.
 
-Checked against every player with enough rated history (about 50,000), it is
-independent of rank as designed
-(r = +0.008) and moderately stable across a player's history (split-half
+Checked on samples of tens of thousands of players, it is independent of rank
+as designed (r = +0.008) and moderately stable across a player's history (split-half
 reliability 0.54). It is **not** better than raw ACS: the two tie at predicting
 a player's next game, and alone, ACS is marginally ahead at predicting match
 results. An early run on a few hundred players said the rating won; it did not
@@ -109,26 +120,58 @@ Countermeasures, enforced in tests rather than by discipline:
 
 ## Results
 
+The table below is the shipped model's own development test slice, written by
+the training run. Quote the locked-holdout figures in the next section
+instead: 53.8% accuracy, AUC 0.5534, log loss 0.6892.
+
 <!-- results:start -->
-Measured on a held-out, time-ordered test set of **10,063 matches** never touched during training or tuning. 46,425 training matches; 52 features.
+Measured on a held-out, time-ordered test set of **38,256 matches** never touched during training or tuning. 66,999 training matches; 55 features.
 
 | Model | Log loss | AUC | Accuracy |
 |---|---|---|---|
-| Margin regression | 0.6894 | 0.547 | 53.4% |
-| Logistic + margin blend | 0.6896 | 0.547 | 53.5% |
-| **Logistic regression (52 features)** | **0.6898** | 0.546 | **53.2% ± 1.0%** |
-| Gradient boosting | 0.6911 | 0.541 | 52.9% |
-| Player rating alone (1 feature) | 0.6922 | 0.526 | 52.0% |
-| Best player's rank (1 feature) | 0.6925 | 0.517 | 50.7% |
-| Average rank — *the baseline to beat* | 0.6928 | 0.521 | 51.5% |
-| Coin flip | 0.6931 | 0.500 | 50.0% |
+| Logistic + margin blend | 0.6875 | 0.559 | 54.2% |
+| Margin regression | 0.6876 | 0.559 | 54.2% |
+| **Logistic regression (55 features)** | **0.6878** | 0.559 | **54.2% ± 0.5%** |
+| Gradient boosting | 0.6879 | 0.558 | 54.1% |
+| Player rating alone (1 feature) | 0.6917 | 0.530 | 52.0% |
+| Best player's rank (1 feature) | 0.6926 | 0.517 | 51.2% |
+| Coin flip | 0.6931 | 0.500 | 50.3% |
+| Average rank — *the baseline to beat* | 0.6933 | 0.500 | 50.3% |
 
-**Bold is the shipped model.** Logistic regression (52 features) is not the lowest log loss, but 4 models finish within one standard error (0.0011) of the best, and among those the simplest one ships. The ranking at the top of this table flips between runs, because the gaps are smaller than the noise.
+**Bold is the shipped model.** Logistic regression (55 features) is not the lowest log loss. It ships because a model must give the same answer when the two teams are swapped, and it is the only trained model here that passed that test. On the validation slice, where the choice is made, 5 others score slightly better, all within one standard error (0.0007).
 
-**Leakage check: 25 independent label shuffles, mean AUC 0.4986 ± 0.0075, 0 of 25 above the 0.55 alarm threshold.** One draw is not a test — a single shuffle has a standard deviation near 0.007, so any one of them can land anywhere and mean nothing.
+**Leakage check: 25 independent label shuffles, mean AUC 0.5012 ± 0.0070, 0 of 25 above the 0.55 alarm threshold.** One draw is not a test — a single shuffle has a standard deviation near 0.007, so any one of them can land anywhere and mean nothing.
 
-Split by how many of the ten players had prior history: **5-6** 0.542, **7-8** 0.537, **9-10** 0.561. Not monotonic, and it flips between retrains — see [docs/MODEL-CHOICE.md](docs/MODEL-CHOICE.md).
+Split by how many of the ten players had prior history: **5-6** 0.545, **7-8** 0.549, **9-10** 0.565. Rising with coverage, as expected.
 <!-- results:end -->
+
+### Confirmed on a locked holdout
+
+The shipped model is the logistic regression on feature set `v1+rank` (55
+features: the original 52, plus each team's average rank movement over its
+players' last 5 and last 20 matches and its average distance below peak rank).
+It was trained on matches before 5 November 2026 (`TRAIN_END` 1793836800) and
+promoted on 2026-12-19. Before it
+shipped it passed the acceptance gate on validation and was then scored once on
+a locked confirmation set: **28,670 matches over 11
+days**, paired against the same model without the rank features (retrained
+through the same date). Nothing was trained or tuned on that set. Matches
+from those dates were looked at twice before it was locked, in one diagnostic and
+one data-format check, and the [ledger](reports/holdout_ledger.jsonl) records both.
+
+| | Log loss | AUC | Accuracy |
+|---|---|---|---|
+| **Rank model (shipped)** | **0.6892** | **0.5534** | **53.8%** |
+| Without the rank features | 0.6902 | 0.5459 | 53.0% |
+
+The paired log-loss gain is +0.00104 against a day-clustered standard error
+of 0.00028, which clears the pre-registered bar of two standard errors. That
+makes it a real improvement, and a small one. It is close to the ceiling that
+matchmaking leaves, because matchmaking already balances the teams. Eleven days
+is fewer than the gate's 21, so treat those standard errors as rough. The
+headline test is still the prospective set, which has not been scored. The
+full record is in [reports/holdout_preregistration.md](reports/holdout_preregistration.md)
+(Result section).
 
 Why the linear model rather than the gradient booster, and what else was tried
 and rejected — Bradley-Terry player strength, symmetric augmentation, the
@@ -137,7 +180,53 @@ every null result recorded rather than quietly dropped. It also has **AUC,
 PR-AUC, precision, recall and F1 for every model**, including each one tried
 and rejected, and what each model actually does.
 
+### During the match
+
+Two models predict from inside the match. Both passed a pre-registered
+acceptance gate on their first attempt, judged on 36,840 validation matches
+played after the 84,228 they were trained on.
+
+| Model | Predicts | AUC | Simplest fair baseline |
+|---|---|---|---|
+| Match winner (logistic, MA-2) | Who wins the match, at the start of each round | **0.814** | 0.811 (score, side, map and pre-match odds) |
+| Round winner (LightGBM, MB-2) | Who wins the round, every ten seconds | **0.819** | 0.798 (players alive, spike state, time) |
+
+Accuracy of the match-winner model by the number of rounds already played:
+
+| Rounds played | Model | Score alone | Matches |
+|---|---|---|---|
+| 0 | 53.1% | 50.1% | 36,840 |
+| 6 | 70.0% | 69.3% | 36,557 |
+| 12 | 76.6% | 76.4% | 36,058 |
+| **18** | **81.9%** | 81.1% | 27,763 |
+| 22 | 76.5% | 74.5% | 12,589 |
+
+It peaks and then falls because lopsided matches have ended by then, and the
+ones still going are close. When the model is at least 80% sure, which is 37% of
+rounds, it is right 90% of the time; the score alone manages the same there. The
+odds in the first row come from the loading-screen model, which the score alone
+does not have. The model's percentages are also slightly less well calibrated than
+the baseline's (error 0.0078 against 0.0026), within what the gate allows. So
+the honest summary is that the score does most of the work and the model adds a
+small, repeatable edge, mostly in close games.
+
+These are validation results on development data. The sealed in-match test set
+has not been opened. The accuracy figures are in
+[reports/inmatch_accuracy.json](reports/inmatch_accuracy.json), written by
+`tools/inmatch_accuracy.py` from the full match data, which is not in this
+repository; the verdicts are in
+[reports/inmatch_gate_ledger.jsonl](reports/inmatch_gate_ledger.jsonl) and the
+method in [docs/INMATCH.md](docs/INMATCH.md).
+
+Both models read economy and kill data that the game client does not show
+during a match, so they run on recorded matches only. A third model (ML-1)
+needs nothing but the running score. It is built into the dashboard and
+switched off until it passes the same gate.
+
 ### It beats rank where rank tells you nothing
+
+*Measured in September 2026 on an earlier model, 52 features and 10,304 test
+matches. Not yet repeated for the shipped one.*
 
 The honest test is the subset where both teams have the same average rank —
 within half a tier, where matchmaking did its job and anything left is genuine
@@ -145,7 +234,7 @@ residual rather than rank in disguise. On those 4,132 test matches:
 
 | Model | Log loss | AUC | Accuracy |
 |---|---|---|---|
-| **Logistic regression (shipped)** | **0.6859** | **0.568** | **54.6% ± 1.5%** |
+| **Logistic regression (September model)** | **0.6859** | **0.568** | **54.6% ± 1.5%** |
 | Coin flip | 0.6931 | 0.500 | 50.6% |
 | Average rank | 0.6932 | 0.493 | 49.4% |
 
@@ -156,19 +245,21 @@ Regenerate with `python -m valwr.model.analyze`.
 
 ### How far to trust a percentage
 
-![Calibration of the shipped model on 10,063 held-out matches](reports/reliability.png)
+![Calibration of the shipped model on 38,256 held-out matches](reports/reliability.png)
 
-Each point is a tenth of the test set, grouped by predicted probability. When
-the model says 60%, that team won 61% of the time, and across the range it is
-off by under a percentage point on average (expected calibration error 0.008).
-The one visible miss is the bottom group: predicted 40%, those teams won 44%,
-so the model is slightly too pessimistic about the underdogs it is surest of.
+Each point is a tenth of the shipped model's test matches, grouped by predicted
+probability. Its percentages are close to what happened: off by 0.8 points on
+average (expected calibration error 0.0085), and by 1.3 on the locked
+confirmation set (0.0127). It is slightly too sure of itself at both ends: its
+top tenth averaged 61.1% and won 59.2%, and its bottom tenth averaged 38.8% and
+won 40.0%.
 
-The histogram is the other half of the story. **90% of predictions fall between
-40.5% and 59.6%.** The model rarely makes a confident call, which is what games
-set up by a working matchmaker should look like.
+Those are also its boldest calls. It rarely goes far from 50%, which is what
+games set up by a working matchmaker should look like.
 
 ### What the model relies on
+
+*Measured on the previous shipped model: 52 features, 10,063 test matches.*
 
 ![Rise in held-out log loss when each feature family is shuffled](reports/importance.png)
 
@@ -246,6 +337,9 @@ which default to `models/`. Both may be absolute or relative to the repository.
 
 ### Collect a dataset
 
+Mine held 215,255 matches and 2,152,500 player records on 27 December 2026. It
+stays on my machine; only the code that collects it is here.
+
 Nothing works without match history, and there is no shipped database — it
 holds other players' statistics and is not redistributable. You build your own.
 
@@ -258,7 +352,7 @@ The crawler snowballs outward from your seed: it fetches a player's recent
 matches, stores all ten players from each, and queues the ones it has not seen.
 It self-limits to the API's 30 requests a minute and collects roughly 1,400
 matches an hour. **A few hours gets you a usable model; overnight gets a good
-one.** Progress is logged to `data/crawl.log`. It pauses itself while
+one**, once the training dates are moved (see Train). Progress is logged to `data/crawl.log`. It pauses itself while
 VALORANT is running, so the dashboard has the whole API quota for your lobbies,
 and picks up again when you close the game.
 
@@ -268,20 +362,28 @@ after three days unless you tell it not to.
 
 ### Train
 
+**First, move the dates.** Training uses fixed dates so that my locked test
+matches stay locked: it ignores every match from 7 December 2026 on. A new
+database is mostly newer than that, and training will stop with "too few to
+split". Set `TRAIN_END`, `VAL_END` and `HOLDOUT_START` in
+`valwr/model/holdout.py` to suit the matches you collected.
+
 ```bash
 python tools/rebuild.py                      # everything below, in order, or none of it
 python tools/improve.py                      # what your own recorded matches say, and what to fix
 ```
 
-`rebuild.py` runs the ten steps that depend on one another -- train, the
+`rebuild.py` runs the steps that depend on one another -- train, the
 README charts, both player-score indexes and their measured hit rates (the
 dashboard's at the 3,000 teams `docs/SCORE-SPEC.md` quotes), the sandbox
-exports, and the metrics tables -- stopping at the first that fails. The
+exports, and the metrics tables -- stopping at the first that fails. It refuses
+to overwrite a model that was promoted through the gate, unless told to. The
 models are backed up first and put back on a failure, so the dashboard never
 runs a new model against an old index. It ends by writing
 `reports/model_manifest.json` and running the audit.
 
-`train` fits ten candidates, picks by the one-standard-error rule, and writes
+`train` fits ten candidates, keeps those that give the same answer when the
+teams are swapped, picks the simplest that ties for best, and writes
 `models/model.joblib` plus a full report to `reports/results.json`. The README
 results block above is generated from that file, so it cannot drift.
 
@@ -366,7 +468,8 @@ responses, which are only needed to re-parse old matches.
 ### Tests
 
 ```bash
-pytest -q                          # 690 tests; needs no .env, model or database
+pip install -e ".[dev]"
+pytest -q                          # 1,399 tests; needs no .env, model or database
 python tools/audit.py              # re-derives documented claims, reports drift
 ```
 
@@ -378,8 +481,8 @@ describe, and constants that have drifted apart.
 
 - **NA / PC / competitive queue only.** Regional metas differ enough that a
   model trained on one does not transfer cleanly.
-- **Pre-match data only.** No in-round or economy state; this predicts at the
-  loading screen, not during play.
+- **The live dashboard predicts at the loading screen.** The in-match models
+  run on recorded matches; the live one is off until it passes its gate.
 - **The live component only works on the machine running the game**, since it
   reads the local client API.
 - **Player data is not redistributed.** The collected database stays local and
@@ -394,6 +497,8 @@ describe, and constants that have drifted apart.
 | [DASHBOARD.md](docs/DASHBOARD.md) | Every element of the live page, and where its numbers come from |
 | [MODEL-CHOICE.md](docs/MODEL-CHOICE.md) | Every model and experiment, every metric, and why logistic regression ships |
 | [MODELING.md](docs/MODELING.md) | The prediction problem, features, leakage traps and validation protocol |
+| [INMATCH.md](docs/INMATCH.md) | The in-match models, and the gate that judges them |
+| [FAILURES.md](docs/FAILURES.md) | Every past failure, and the check that now guards against it |
 | [DATA.md](docs/DATA.md) | The database, the temporal store, and sampling |
 | [API-NOTES.md](docs/API-NOTES.md) | HenrikDev, valorant-api.com and the local client, as verified |
 | [SANDBOX.md](docs/SANDBOX.md) | Synthetic scenarios that probe the model's behaviour |

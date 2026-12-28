@@ -12,6 +12,7 @@ would still look plausible, and nothing would raise. The shared path is why
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -24,6 +25,68 @@ from valwr.model import serving
 from valwr.live.resolve import Resolution
 
 TEAM_A = fb.TEAM_A          # "Blue" -- the perspective the target is defined from
+
+# --- the never-seen-player fallback ----------------------------------------
+#
+# A player with no stored row before the match used to reach the model as
+# tier 0 and account level 0. Training never sends that for a ranked player:
+# it reads the target row's real values. On the validation replay
+# (docs/LIVE-SKEW.md) those zeros were the whole live skew: +0.0020 log loss
+# when no fetch lands, about +0.009 on matches with four or five unknown slots.
+#
+# With LOBBY_FALLBACK on, such a player is sent the rounded mean of the
+# *known* values of the other players in this same roster, which the live
+# path has already read from the store before the match. Nothing else is
+# requested from anyone. Validated on the replay before it was switched on:
+# see "What was changed" in docs/LIVE-SKEW.md, which holds the table this
+# default rests on.
+LOBBY_FALLBACK = True
+
+# Same team first, when at least this many of the player's teammates have a
+# usable value (matchmaking balances within a few tiers, but a team's own
+# known players are the closer guess); otherwise the whole lobby.
+FALLBACK_MIN_SAME_TEAM = 2
+
+
+def _round_half_up(x: float) -> int:
+    """Deterministic rounding. Python's round() is banker's (2.5 -> 2)."""
+    return int(math.floor(x + 0.5))
+
+
+def lobby_fallback(rows: list[dict]) -> list[dict]:
+    """Fill a missing tier or account level from the rest of the roster.
+
+    `rows` are roster rows as `_roster_rows` returns them (keys `team`,
+    `tier`, `account_level`). Returns new dicts; the input is not modified.
+
+    - **Unknown**: a value that is None -- no stored row before the match (or a
+      stored NULL). A stored tier of 0 is a real value (unranked) and is kept.
+    - **Donors**: the other players in the same roster whose value is known and
+      above 0. Unranked players (tier 0) say nothing about the lobby's rank, so
+      they are not donors; donors are never themselves filled values.
+    - **Which donors**: the player's own team if it has at least
+      FALLBACK_MIN_SAME_TEAM donors, otherwise the whole lobby.
+    - **Value**: the donors' mean, rounded half up to an integer (both fields
+      are integers in training).
+    - **Nobody known**: the value stays None, which `build_match` turns into 0
+      -- the behaviour without the fallback.
+
+    Tier and account level are filled independently, by the same rule. Pure and
+    deterministic: it reads nothing but `rows`.
+    """
+    out = [dict(r) for r in rows]
+    for key in ("tier", "account_level"):
+        donors = [(r["team"], float(r[key])) for r in rows
+                  if r.get(key) is not None and r[key] > 0]
+        for r in out:
+            if r.get(key) is not None:
+                continue
+            same = [v for t, v in donors if t == r["team"]]
+            pool = same if len(same) >= FALLBACK_MIN_SAME_TEAM else [
+                v for _, v in donors]
+            if pool:
+                r[key] = _round_half_up(sum(pool) / len(pool))
+    return out
 
 
 @dataclass(frozen=True)
@@ -42,14 +105,14 @@ class Prediction:
 
 
 def _roster_rows(match: LiveMatch, conn: sqlite3.Connection,
-                 as_of: int) -> list[dict]:
+                 as_of: int, fallback: bool | None = None) -> list[dict]:
     """Roster in the shape build_match expects.
 
     Tier and account level come from the most recent row the store held
     *before* `as_of`. Live, the client does not hand them over, and fetching
-    them would cost requests the deadline cannot spare -- so a player we have
-    never seen contributes neutral values, which is what shrinkage would
-    produce anyway.
+    them would cost requests the deadline cannot spare. A player we have never
+    seen gets `lobby_fallback`'s value when `fallback` is on (None means the
+    module's LOBBY_FALLBACK), and otherwise None, which build_match sends as 0.
 
     The `as_of` filter is a no-op live, where nothing later than now exists.
     It exists for replay: without it a backtest reads each player's *future*
@@ -72,13 +135,18 @@ def _roster_rows(match: LiveMatch, conn: sqlite3.Connection,
             "tier": seen["tier"] if seen else None,
             "account_level": seen["account_level"] if seen else None,
         })
+    if LOBBY_FALLBACK if fallback is None else fallback:
+        rows = lobby_fallback(rows)
     return rows
 
 
 def predict(conn: sqlite3.Connection, match: LiveMatch, bundle: dict,
             resolution: Resolution, own_puuid: str,
-            as_of: int | None = None) -> Prediction | None:
-    """Predict a live match. None when the roster is too thin to say anything."""
+            as_of: int | None = None,
+            fallback: bool | None = None) -> Prediction | None:
+    """Predict a live match. None when the roster is too thin to say anything.
+
+    `fallback` overrides LOBBY_FALLBACK for this call (the replay uses it)."""
     if len(match.players) < 2:
         return None
 
@@ -94,7 +162,8 @@ def predict(conn: sqlite3.Connection, match: LiveMatch, bundle: dict,
         "rounds_red": None,
     }
 
-    mf = fb.build_match(conn, live_match, _roster_rows(match, conn, as_of),
+    mf = fb.build_match(conn, live_match,
+                        _roster_rows(match, conn, as_of, fallback),
                         bundle["norms"], bundle["prior_rate"], bundle["roles"],
                         require_outcome=False)
     if mf is None:

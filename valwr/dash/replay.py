@@ -103,6 +103,7 @@ def replay_state(conn, match_id: str, bundle: dict, index, own_puuid: str,
         "coverage": resolution.coverage, "confidence": resolution.confidence,
         "fetched": 0, "model": bundle.get("best", "?"),
         "lookup": {"pending": [], "remaining": 0}, "your_picks": None,
+        "live": None,
         "warnings": [],
         # Exact, not inferred: a finished match records who queued with whom.
         "parties": ST.parties(conn, match, as_of,

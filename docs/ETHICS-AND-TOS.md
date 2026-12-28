@@ -18,6 +18,8 @@ banned" — which is accurate but unhelpfully vague. Concretely:
 - Read the lockfile to authenticate against `127.0.0.1`
 - Read match state: the current match ID, the ten PUUIDs, locked agents, teams
 - Read your own account identity and region
+- Read your own chat presence for the running score. The local list also holds
+  your friends' presences; those are skipped, never decoded
 - Poll for the current match every few seconds, and listen on the client's
   local websocket for the announcement that agent select or a match has begun.
   The only message sent on it is the subscription; it reads, and acts on

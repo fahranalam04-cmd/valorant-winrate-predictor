@@ -71,12 +71,15 @@ class Strengths:
 
 def _rosters(conn: sqlite3.Connection, as_of: int):
     """Blue/Red rosters and outcome for every resolved match before `as_of`."""
+    from valwr.model.holdout import assert_development
+    from valwr.model.split import TARGET_SQL
+    assert_development(as_of - 1, "strength cutoff")
     rows = conn.execute(
         "SELECT mp.match_id AS match_id, mp.puuid AS puuid, mp.team AS team, "
         "       m.winner AS winner "
         "FROM match_players mp "
         "JOIN matches m ON m.match_id = mp.match_id "
-        "WHERE m.started_at < ? AND m.winner IN ('Blue','Red')",
+        f"WHERE m.started_at < ? AND {TARGET_SQL}",
         (as_of,)).fetchall()
 
     by_match: dict[str, dict] = defaultdict(

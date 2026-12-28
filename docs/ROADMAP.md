@@ -136,7 +136,7 @@ passes.
   metric.
 - **No calibration layer.** Isotonic recalibration, fitted on validation, made
   held-out log loss worse (0.6899 against 0.6890). The raw model is already
-  calibrated to within a point — expected calibration error 0.008.
+  calibrated to within a point on average — expected calibration error 0.0085.
 - **No SHAP.** For a linear model, each feature's contribution is exactly its
   weight times its standardised value, and those contributions sum to the
   prediction. That is what the dashboard shows. SHAP would approximate a number

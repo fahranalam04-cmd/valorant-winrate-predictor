@@ -21,6 +21,13 @@ was live at the time -- on the same matches, at the same `as_of`.
 training window can no longer judge the model, and the report says so rather
 than quietly counting it.
 
+**Development matches only.** The database is opened through
+`holdout.open_development`, so recorded predictions made at or after the
+development end -- every one since the holdout freeze -- are invisible here,
+and so are their matches. Scoring those is a recorded look at a holdout:
+`python tools/score_holdout.py --set live`. The dashboard keeps recording
+them; only reading their outcomes is gated.
+
 Nothing here retrains on the prediction log. The finished matches are stored
 like any other and reach training the usual way, through the time-ordered
 split; the log of what was predicted is never a feature or a label.
@@ -39,7 +46,7 @@ sys.path.insert(0, ".")
 from valwr import config
 from valwr.live import review
 from valwr.model import split
-from valwr.store import schema
+from valwr.model.holdout import open_development
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "reports" / "live_review.json"
@@ -98,7 +105,9 @@ def fairness(conn, rows) -> dict:
         b = split.compute(conn)
     except ValueError:
         return {}
-    out = {"train": [], "val": [], "test": []}
+    # "holdout" is anything at or after the development end. Those matches
+    # were never in any split, and the guarded connection hides them here.
+    out = {"train": [], "val": [], "test": [], "holdout": []}
     for r in rows:
         started = conn.execute(
             "SELECT started_at FROM matches WHERE match_id = ?",
@@ -150,7 +159,8 @@ def report(conn) -> dict:
         print()
         print(f"  Where these matches sit in the current split: "
               f"{fair['train']} train, {fair['val']} validation, "
-              f"{fair['test']} test.")
+              f"{fair['test']} test. Matches past the development end are "
+              f"locked away and not shown.")
         if fair["train"]:
             print(f"  {fair['train']} have drifted into the training "
                   f"window and no longer judge the model fairly. They stay "
@@ -194,10 +204,12 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="improve")
     ap.add_argument("--retrain", action="store_true",
                     help="retrain, then re-measure on the same matches")
+    ap.add_argument("--replace-promoted", action="store_true",
+                    help="with --retrain: let it overwrite a promoted model")
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
     card = report(conn)
 
     rows = list(conn.execute(
@@ -242,12 +254,16 @@ def main(argv=None) -> int:
         # older than its model.
         sys.path.insert(0, str(ROOT / "tools"))
         import rebuild
-        if rebuild.run(s.models_path, s.database_path) != 0:
+        code = rebuild.run(s.models_path, s.database_path,
+                           replace_promoted=args.replace_promoted)
+        if code == 2:                                  # refused; it said why
+            return 2
+        if code != 0:
             print("  the rebuild failed; the previous models are back in place")
             return 1
         print(f"\n  retrained in {time.time() - started:.0f}s")
 
-        conn = schema.connect(s.database_path)       # the bundle changed
+        conn = open_development(s.database_path)       # the bundle changed
         after = rescore(conn, load_bundle(), index, rows)
         if before and before.get("n") and after.get("n"):
             print(f"\n  On the same {after['n']} matches: "

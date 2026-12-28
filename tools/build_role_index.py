@@ -30,7 +30,7 @@ from valwr import config
 from valwr.model import split
 from valwr.rating import role_score as R
 from valwr.rating import roleindex
-from valwr.store import schema
+from valwr.model.holdout import open_serving
 
 
 def main(argv=None) -> int:
@@ -41,7 +41,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_serving(s.database_path)
     b = split.compute(conn)
     roles_by_agent = R.roles_by_agent(conn)
     if not roles_by_agent:

@@ -49,3 +49,62 @@ def pytest_unconfigure(config):
     import gc
     gc.collect()
     shutil.rmtree(_SANDBOX, ignore_errors=True)
+
+
+# --- the failure ledger's statuses against what actually ran -------------
+#
+# Every pytest outcome of this session, keyed "test/file.py::test_name" (all
+# parametrizations folded together: a guard passes only if every case does).
+# test_failure_ledger.py::test_every_status_agrees_with_this_runs_outcomes is
+# moved to the very end of the run and compares them with the ledger, so a
+# "guarded" entry whose test failed, or a "FIRING" entry whose test passed, is
+# a counted failure of the run rather than a document that quietly lies.
+
+OUTCOMES: dict[str, str] = {}
+# Every test this session will run, keyed the same way, fixed after `-k` and
+# other deselection.
+COLLECTED: set[str] = set()
+# A full run: nothing deselected and every test/test_*.py file collected. Only
+# a full run fails a ledger guard that was never collected or never ran; a
+# subset run skips that part of the status check, with the reason.
+FULL_RUN = False
+_DESELECTED = [0]
+LAST = "test_every_status_agrees_with_this_runs_outcomes"
+
+
+def _key(nodeid: str) -> str:
+    path, _, name = nodeid.partition("::")
+    return f"{path.replace(os.sep, '/')}::{name.split('[', 1)[0]}"
+
+
+def pytest_deselected(items):
+    _DESELECTED[0] += len(items)
+
+
+def pytest_collection_finish(session):
+    global FULL_RUN
+    COLLECTED.update(_key(i.nodeid) for i in session.items)
+    files = {_key(i.nodeid).split("::")[0] for i in session.items}
+    on_disk = {f"test/{p.name}" for p in Path(__file__).parent.glob("test_*.py")}
+    FULL_RUN = _DESELECTED[0] == 0 and on_disk <= files
+
+
+def pytest_collection_modifyitems(session, config, items):
+    last = [i for i in items if i.name == LAST]
+    if last:
+        items[:] = [i for i in items if i.name != LAST] + last
+
+
+def pytest_runtest_logreport(report):
+    # One outcome per test, all its parametrizations folded: any failed case
+    # makes it failed, and any skipped case makes it skipped -- a passing case
+    # never hides a skipped one.
+    if report.when == "call" or report.outcome != "passed":
+        key = _key(report.nodeid)
+        prior = OUTCOMES.get(key)
+        if report.failed or prior == "failed":
+            OUTCOMES[key] = "failed"
+        elif report.skipped or prior == "skipped":
+            OUTCOMES[key] = "skipped"
+        else:
+            OUTCOMES[key] = "passed"

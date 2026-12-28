@@ -21,6 +21,18 @@ candidates' test predictions from the saved bundle to add precision and recall,
 and first proves they are the same predictions by reproducing every recorded
 log loss — so nothing in the tables below was selected on.
 
+> **The shipped model changed on 2026-12-19.** It is now the logistic
+> regression on feature set `v1+rank`: 55 features, trained before
+> `TRAIN_END` 1793836800. It passed the acceptance gate and was confirmed once
+> on the locked confirmation set: **28,670 matches over 11 days**, accuracy
+> 53.8% against 53.0% without the rank features, AUC 0.5534 against 0.5459,
+> log loss 0.6892 against 0.6902. That is a small gain, near the ceiling that
+> matchmaking leaves. See `reports/holdout_preregistration.md` (Result).
+> The tables and figures below were measured on the previous 52-feature model
+> (10,063 test matches). They still explain why the linear model is used, but
+> they have not been regenerated with `tools/model_metrics.py` for the rank
+> model.
+
 ---
 
 ## The models, in plain terms
@@ -90,7 +102,7 @@ above their own rank who also top their lobbies far more often than chance.
    smaller than the noise.
 3. **It is symmetric by construction.** Swap the teams and it mirrors to
    machine precision. The booster gives two identical teams different odds.
-4. **It is already calibrated.** Expected calibration error 0.008. Adding an
+4. **It is already calibrated.** Expected calibration error 0.0085. Adding an
    isotonic layer made held-out log loss *worse* (0.6899 against 0.6890), and
    in September, when it was examined closely, had it call Blue in three
    matches out of four.
@@ -178,8 +190,9 @@ not. Three things follow:
   while its precision falls to 0.531 and its log loss gets worse. The coin flip,
   calling Blue every time, has perfect recall and the base-rate precision. High
   recall here is a symptom, not an achievement.
-- **PR-AUC's chance level is Blue's win rate, 0.507** — not 0.5 — so the shipped
-  model's 0.562 is about as far above chance as its AUC of 0.560 is.
+- **PR-AUC's chance level is Blue's win rate, 0.507** — not 0.5 — so the
+  previously shipped model's 0.562 was about as far above chance as its AUC of
+  0.560 was.
 
 Log loss decides, because the product is a probability. AUC, precision and
 recall are here for completeness, and because a reader will ask.

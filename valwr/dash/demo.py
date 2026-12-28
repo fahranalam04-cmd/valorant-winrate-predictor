@@ -315,6 +315,7 @@ def demo_state(conn=None, phase: str = "coregame") -> dict:
         "players": players,
         "lookup": {"pending": [], "remaining": 0},
         "your_picks": None,
+        "live": None,
         "prediction": {"own_probability": 0.5731, "win_probability": 0.5731,
                        "factors": [{"name": "d_rank", "value": 0.182},
                                    {"name": "d_acs", "value": -0.061},
@@ -358,6 +359,7 @@ def _pregame(players: list[dict]) -> dict:
         "players": ours,
         "lookup": {"pending": pending, "remaining": 2 * len(pending)},
         "your_picks": demo_picks(),
+        "live": None,
         "prediction": None,
     }
 

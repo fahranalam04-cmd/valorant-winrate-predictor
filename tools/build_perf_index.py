@@ -24,7 +24,7 @@ from valwr import config
 from valwr.model import split
 from valwr.rating import potential as P
 from valwr.rating.normalize import build_norms
-from valwr.store import schema
+from valwr.model.holdout import open_serving
 
 
 def main(argv=None) -> int:
@@ -39,7 +39,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_serving(s.database_path)
     b = split.compute(conn)
     print(f"training period ends {b.train_end}")
 

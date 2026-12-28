@@ -126,7 +126,11 @@ def check_predicts_next_match(conn, as_of, norms, min_matches=4) -> dict:
 
 
 def run(conn: sqlite3.Connection) -> dict:
-    as_of = conn.execute("SELECT MAX(started_at) + 1 t FROM matches").fetchone()["t"]
+    # Everything up to the development end, never into the holdouts: "the
+    # newest match plus one" stopped meaning development data at the freeze.
+    from valwr.model.holdout import DEVELOPMENT_END
+    newest = conn.execute("SELECT MAX(started_at) + 1 t FROM matches").fetchone()["t"]
+    as_of = min(newest or DEVELOPMENT_END, DEVELOPMENT_END)
     norms = build_norms(conn, as_of)
     return {
         "norms_rows": norms.rows_used,
@@ -138,10 +142,10 @@ def run(conn: sqlite3.Connection) -> dict:
 
 def main(argv=None) -> int:
     from valwr import config
-    from valwr.store import schema
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    from valwr.model.holdout import open_development
+    conn = open_development(s.database_path)
     res = run(conn)
 
     def fmt(v):

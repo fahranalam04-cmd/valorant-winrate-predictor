@@ -40,7 +40,8 @@ sys.path.insert(0, ".")
 from valwr import config
 from valwr.features import build as fb
 from valwr.model import serving
-from valwr.store import reference, schema, temporal
+from valwr.store import reference, temporal
+from valwr.model.holdout import open_development
 
 MIN_COVERAGE = 5
 
@@ -103,7 +104,7 @@ def main(argv=None) -> int:
 
     bundle = joblib.load(args.old / "model.joblib")
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
     release = _epoch(args.release)
 
     # Unseen by the old model means newer than anything in the database it
@@ -120,9 +121,14 @@ def main(argv=None) -> int:
         print(f"no model manifest at {args.manifest_rev}; pass --manifest-rev "
               "for the commit the old model was built at")
         return 1
+    # Bounded above by the development end: the holdouts are scored only by
+    # tools/score_holdout.py, never by a diagnostic.
+    from valwr.model import split
+    from valwr.model.holdout import DEVELOPMENT_END
     matches = conn.execute(
-        "SELECT * FROM matches WHERE winner IN (?,?) AND started_at > ? "
-        "ORDER BY started_at", (fb.TEAM_A, fb.TEAM_B, cutoff)).fetchall()
+        f"SELECT m.* FROM matches m WHERE {split.TARGET_SQL} "
+        "AND m.started_at > ? AND m.started_at < ? ORDER BY m.started_at",
+        (cutoff, DEVELOPMENT_END)).fetchall()
     has_agent = {r[0] for r in conn.execute(
         "SELECT DISTINCT match_id FROM match_players WHERE agent = ?",
         (args.agent,))}

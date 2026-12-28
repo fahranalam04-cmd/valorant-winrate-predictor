@@ -13,6 +13,12 @@ time, so over ten matches anywhere from 3 to 8 correct is unremarkable: the
 standard error on ten is about 16 percentage points. This exists to show you
 what the model said and what happened, side by side, not to score it. The
 output repeats that where the numbers are, because a 7/10 looks like skill.
+
+**Development matches only.** Your recent games now fall in the holdout
+windows (valwr/model/holdout.py), and replaying a model against them reads
+holdout outcomes. So the replay runs on the guarded development connection
+and shows your most recent games *before* the development end. Scoring
+anything later is a recorded look: tools/score_holdout.py.
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ from valwr.live.roster import LiveMatch, LivePlayer
 from valwr.rating import potential as P
 from valwr.rating.normalize import build_norms
 from valwr.rating.rating import rate_performance
+from valwr.model.holdout import open_development
 from valwr.store import normalize, schema
 
 
@@ -100,7 +107,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
     puuid = args.puuid or local_puuid(conn, s.riot_name,
                                       getattr(s, "riot_tag", None))
     if not puuid:
@@ -108,7 +115,10 @@ def main(argv=None) -> int:
         return 1
 
     if args.fetch:
-        gained = refresh(conn, s, puuid)
+        # Ingestion needs a writer; the replay itself never gets one.
+        writer = schema.connect(s.database_path)
+        gained = refresh(writer, s, puuid)
+        writer.close()
         print(f"refreshed your account: {gained:+d} new player-rows\n")
 
     bundle = joblib.load(s.models_path / "model.joblib")
@@ -125,7 +135,8 @@ def main(argv=None) -> int:
 
     print(f"model: {bundle['best']}   index top-1 rate: "
           f"{index.top1_rate if index.top1_rate is not None else 'unmeasured'}")
-    print(f"replaying your last {len(mine)} matches\n")
+    print(f"replaying your last {len(mine)} matches before the development "
+          f"end (later ones are holdout; see tools/score_holdout.py)\n")
     print(f"  {'when':<12}{'map':<9}{'pred':>6}{'result':>8}  "
           f"{'call':<6}{'best player predicted':<24}{'actually best':<22}")
     print("  " + "-" * 92)

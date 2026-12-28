@@ -341,4 +341,18 @@ def test_the_preflight_warns_but_does_not_stop(tmp_path, monkeypatch, models):
     warned = [p for p in problems if "model_manifest.json" in p]
     assert warned and all(p.startswith("Optional") for p in warned), \
         "a warning, never a reason to refuse to start"
-    assert "tools\\rebuild.py" in warned[0]
+    assert "valwr.model.manifest" in warned[0]
+
+
+def test_replacing_a_promoted_model_on_purpose_reaches_the_training_step(
+        models, database, tmp_path, monkeypatch):
+    rebuild = _tool("rebuild")
+    monkeypatch.setattr(rebuild.manifest, "replacing_promoted", lambda *a: "promoted")
+    runner = Runner(models)
+    path = tmp_path / "manifest.json"
+    assert rebuild.run(models, database, runner=runner, manifest_path=path) == 2
+    assert not runner.ran
+    assert rebuild.run(models, database, runner=runner, manifest_path=path,
+                       replace_promoted=True) == 0
+    assert [c for c in runner.ran if "--replace-promoted" in c] == [
+        [*rebuild.STEPS[1][1], "--replace-promoted"]]

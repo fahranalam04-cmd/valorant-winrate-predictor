@@ -26,7 +26,9 @@ END = "<!-- results:end -->"
 # Presentation names, and the order the ladder should be read in. Anything not
 # listed still appears, after these.
 DISPLAY = {
-    "logistic regression": "Logistic regression (52 features)",
+    # The count comes from results.json: a label fixed at 52 kept describing
+    # the old feature set after the 55-feature rank model shipped.
+    "logistic regression": "Logistic regression ({n} features)",
     "logistic + margin blend": "Logistic + margin blend",
     "margin regression": "Margin regression",
     "gradient boosting": "Gradient boosting",
@@ -37,8 +39,36 @@ DISPLAY = {
 }
 
 
+def _display(name: str, res: dict) -> str:
+    return DISPLAY.get(name, name).format(n=res.get("n_features", "?"))
+
+
 def ci95(accuracy: float, n: int) -> float:
     return 1.96 * math.sqrt(max(accuracy * (1 - accuracy), 1e-9) / n) * 100
+
+
+def _why_it_ships(name: str, res: dict) -> str:
+    """Why the bold row is not the top one, from what the run recorded."""
+    out = (f"**Bold is the shipped model.** {_display(name, res)} is not the lowest "
+           f"log loss.")
+    val = {r["name"]: r["log_loss"] for r in res.get("validation") or []}
+    able, se = res.get("shippable") or [], res.get("log_loss_se")
+    if name in val and se:
+        better = [n for n, v in val.items() if v < val[name]]
+        near = max((val[name] - val[n] for n in better), default=0.0) <= se
+        if len(able) == 1:
+            out += (" It ships because a model must give the same answer when the two "
+                    "teams are swapped, and it is the only trained model here that "
+                    "passed that test.")
+        else:
+            out += (" It is the simplest that ties for best "
+                    "among those that give the same answer when the teams are swapped.")
+        if better:
+            out += (f" On the validation slice, where the choice is made, {len(better)} "
+                    f"{'other scores' if len(better) == 1 else 'others score'} slightly "
+                    f"better, {'all' if near else 'not all'} within one standard error "
+                    f"({se:.4f}).")
+    return out
 
 
 def render(res: dict) -> str:
@@ -64,7 +94,7 @@ def render(res: dict) -> str:
         # Calibrated variants are an implementation detail, not a rung.
         if "isotonic" in r["name"] or "platt" in r["name"]:
             continue
-        label = DISPLAY.get(r["name"], r["name"])
+        label = _display(r["name"], res)
         mark = "**" if r is best else ""
         acc = f"{r['accuracy'] * 100:.1f}%"
         if r is best:
@@ -75,18 +105,7 @@ def render(res: dict) -> str:
     # When the shipped model is not the lowest log loss, say so here rather
     # than leaving a reader to wonder why the bold row is not the top one.
     if shipped_name and rows and rows[0]["name"] != shipped_name:
-        se = res.get("log_loss_se")
-        tied = res.get("n_tied")
-        out += [
-            "",
-            f"**Bold is the shipped model.** {DISPLAY.get(shipped_name, shipped_name)} "
-            f"is not the lowest log loss"
-            + (f", but {tied} models finish within one standard error "
-               f"({se:.4f}) of the best" if se and tied else "")
-            + ", and among those the simplest one ships. The ranking at the top "
-              "of this table flips between runs, because the gaps are smaller "
-              "than the noise.",
-        ]
+        out += ["", _why_it_ships(shipped_name, res)]
 
     if shuf:
         out += [

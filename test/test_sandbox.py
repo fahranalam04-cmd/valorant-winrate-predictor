@@ -50,6 +50,30 @@ def model(bundle):
     return pred.shipped(bundle)
 
 
+def _synthetic_bundle() -> dict:
+    """A bundle fitted by train.fit_logistic on random data, with empty norms.
+
+    Its coefficients mean nothing, but it is built by the same fitting and
+    explanation code the shipped model is, so the exactness tests below run
+    on a fresh clone and in CI, where models/ does not exist."""
+    import numpy as np
+
+    from valwr.features import build as fb
+    from valwr.model import train
+    from valwr.rating.normalize import Norms
+    cols = fb.feature_names()
+    rng = np.random.default_rng(0)
+    X = rng.normal(0.1, 1.0, size=(400, len(cols)))
+    return {"estimators": {"logistic": train.fit_logistic(X, rng.integers(0, 2, 400))},
+            "best": "logistic regression", "columns": cols, "norms": Norms(),
+            "prior_rate": 0.5, "roles": dict(world.FALLBACK_ROLES), "norms_as_of": 0}
+
+
+@pytest.fixture(scope="module")
+def synthetic_bundle():
+    return _synthetic_bundle()
+
+
 def sample_scenarios():
     return [scenarios.get(n) for n in SAMPLE]
 
@@ -198,7 +222,37 @@ def test_mirroring_negates_the_feature_vector_exactly(bundle):
         assert runner.antisymmetry_error(s, bundle) < 1e-9, s.name
 
 
-def test_mirrored_probabilities_sum_to_one(bundle, model):
+def _mirror_exact(bundle):
+    model = pred.shipped(bundle)
+    for s in sample_scenarios():
+        r = runner.run(s, model, bundle)
+        assert r.mirror_error < 1e-12, f"{s.name}: {r.mirror_error}"
+
+
+def _contributions_exact(bundle):
+    logistic = pred.predictors(bundle, "logistic")[0]
+    for s in sample_scenarios():
+        feats = runner.features_for(s, bundle)
+        contribs = pred.linear_contributions(bundle, feats,
+                                             n=len(bundle["columns"]))
+        p = logistic.predict_proba(feats)
+        logit = math.log(p / (1 - p))
+        assert abs(sum(v for _, v in contribs) - logit) < 1e-8, (
+            f"{s.name}: contributions sum to "
+            f"{sum(v for _, v in contribs)}, model logit is {logit}")
+
+
+def test_the_trained_bundle_mirrors_exactly(bundle):
+    """The same check on the bundle in models/; skips on a fresh clone."""
+    _mirror_exact(bundle)
+
+
+def test_the_trained_bundles_contributions_reconstruct_its_logit(bundle):
+    """The same check on the bundle in models/; skips on a fresh clone."""
+    _contributions_exact(bundle)
+
+
+def test_mirrored_probabilities_sum_to_one(synthetic_bundle):
     """Exactly, for the shipped model -- not to a tolerance.
 
     This used to allow 1e-3, because `StandardScaler` subtracted non-zero
@@ -209,14 +263,14 @@ def test_mirrored_probabilities_sum_to_one(bundle, model):
 
     The bound is deliberately tight. A loose one would silently accept a
     regression that reintroduced an intercept, which is precisely the change
-    this is here to catch.
+    this is here to catch. Run on a synthetic bundle fitted by the same code,
+    so it runs everywhere; test_the_trained_bundle_mirrors_exactly repeats it
+    on the bundle in models/ where there is one.
     """
-    for s in sample_scenarios():
-        r = runner.run(s, model, bundle)
-        assert r.mirror_error < 1e-12, f"{s.name}: {r.mirror_error}"
+    _mirror_exact(synthetic_bundle)
 
 
-def test_linear_contributions_reconstruct_the_logit(bundle):
+def test_linear_contributions_reconstruct_the_logit(synthetic_bundle):
     """Every contribution summed must equal the model's own logit, exactly.
 
     With no intercept the decomposition is complete, so this is an equality
@@ -228,18 +282,10 @@ def test_linear_contributions_reconstruct_the_logit(bundle):
     `with_mean=False` the model stopped subtracting a mean while the
     explanation kept doing it. Nothing raised, every number still looked
     plausible, and the whole suite stayed green while the reported factors
-    described a model that was not running.
+    described a model that was not running. Synthetic bundle, so it runs
+    everywhere; the trained-bundle variant follows below.
     """
-    logistic = pred.predictors(bundle, "logistic")[0]
-    for s in sample_scenarios():
-        feats = runner.features_for(s, bundle)
-        contribs = pred.linear_contributions(bundle, feats,
-                                             n=len(bundle["columns"]))
-        p = logistic.predict_proba(feats)
-        logit = math.log(p / (1 - p))
-        assert abs(sum(v for _, v in contribs) - logit) < 1e-8, (
-            f"{s.name}: contributions sum to "
-            f"{sum(v for _, v in contribs)}, model logit is {logit}")
+    _contributions_exact(synthetic_bundle)
 
 
 def test_identical_teams_give_a_zero_difference_vector(bundle):

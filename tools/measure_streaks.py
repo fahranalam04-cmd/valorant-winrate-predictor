@@ -28,7 +28,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from valwr import config  # noqa: E402
-from valwr.store import schema  # noqa: E402
+from valwr.model.holdout import DEVELOPMENT_END, open_development  # noqa: E402
 
 BACK_TO_BACK_SECONDS = 55 * 60      # live/streak.py COMPLETE_WITHIN_SECONDS
 
@@ -45,7 +45,8 @@ def games(conn: sqlite3.Connection) -> pd.DataFrame:
         "mp.damage_dealt * 1.0 / mp.rounds_played AS adr "
         "FROM match_players mp JOIN matches m USING (match_id) "
         "WHERE m.mode = 'competitive' AND mp.rounds_played > 0 "
-        "AND mp.won IS NOT NULL", conn)
+        "AND mp.won IS NOT NULL AND mp.started_at < ?", conn,
+        params=(DEVELOPMENT_END,))
     df = df.sort_values(["puuid", "t"]).reset_index(drop=True)
     df["adr_vs_own"] = df.adr - df.groupby("puuid").adr.transform("mean")
     chained = ((df.puuid == df.puuid.shift())
@@ -77,7 +78,7 @@ def line(label: str, g: pd.DataFrame) -> str:
 
 def main() -> int:
     db = config.load(require_key=False).database_path
-    conn = sqlite3.connect(schema.uri(db), uri=True)
+    conn = open_development(db)
     df = games(conn)
     print(f"  {len(df):,} competitive games, {df.puuid.nunique():,} players; "
           f"next-game win rate overall {df.won.mean():.1%}\n")

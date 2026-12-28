@@ -25,6 +25,7 @@ it keeps the models it loaded.
 
 from __future__ import annotations
 
+import argparse
 import platform
 import shutil
 import subprocess
@@ -127,8 +128,12 @@ def provenance(database: Path, seconds: dict, sha: str | None) -> dict:
 
 
 def run(models: Path, database: Path, runner=subprocess.run,
-        manifest_path: Path | None = None) -> int:
+        manifest_path: Path | None = None, replace_promoted: bool = False) -> int:
     manifest_path = manifest_path or manifest.PATH
+    refused = manifest.replacing_promoted(models, manifest_path)
+    if refused and not replace_promoted:
+        print(f"  REFUSED -- {refused}")
+        return 2
     sha = commit()
     saved = backup(models)
     print(f"  models backed up to {saved.relative_to(models.parent)}")
@@ -136,6 +141,8 @@ def run(models: Path, database: Path, runner=subprocess.run,
     try:
         for i, (label, cmd) in enumerate(STEPS, 1):
             print(f"\n  [{i}/{len(STEPS)}] {label}", flush=True)
+            if replace_promoted and "valwr.model.train" in cmd:
+                cmd = [*cmd, "--replace-promoted"]
             started = time.monotonic()
             try:
                 code = runner(cmd, cwd=ROOT).returncode
@@ -169,11 +176,15 @@ def run(models: Path, database: Path, runner=subprocess.run,
 
 def main(argv=None) -> int:
     from valwr import config
+    ap = argparse.ArgumentParser(prog="rebuild")
+    ap.add_argument("--replace-promoted", action="store_true",
+                    help="let this ungated build overwrite a promoted model")
+    args = ap.parse_args(argv)
     s = config.load(require_key=False)
     if not s.database_path.exists():
         print(f"  no database at {s.database_path}")
         return 1
-    return run(s.models_path, s.database_path)
+    return run(s.models_path, s.database_path, replace_promoted=args.replace_promoted)
 
 
 if __name__ == "__main__":

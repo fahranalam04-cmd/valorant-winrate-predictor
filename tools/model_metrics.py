@@ -32,7 +32,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 sys.path.insert(0, ".")
 
@@ -40,7 +39,7 @@ from valwr import config
 from valwr.model import evaluate, split
 from valwr.model.baselines import FittedBaseline
 from valwr.model.train import calibrate
-from valwr.store import schema
+from valwr.model.holdout import open_development
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "reports" / "results.json"
@@ -73,11 +72,17 @@ WHAT = {
 }
 
 
-def load_slices(conn):
-    """train, val, test -- ordered and de-duplicated exactly as train.py does."""
+def load_slices(conn, bundle: dict):
+    """train, val, test -- ordered and de-duplicated exactly as train.py does.
+
+    Sliced at the boundaries the matrix records it was built with, and refused
+    if those norms are not the bundle's (features.build.read_matrix).
+    """
+    from valwr.features import build as fb
     s = config.load(require_key=False)
-    df = pd.read_parquet(s.database_path.parent / "features.parquet")
-    df = split.apply(df, split.compute(conn)).sort_values("started_at")
+    df, meta = fb.read_matrix(s.database_path.parent / "features.parquet",
+                              expect=fb.expect_for_bundle(bundle))
+    df = split.apply(df, split.from_matrix(meta)).sort_values("started_at")
     df = df.reset_index(drop=True).drop_duplicates(subset="match_id", keep="first")
     return tuple(df[df["slice"] == k] for k in ("train", "val", "test"))
 
@@ -101,7 +106,8 @@ def predictions(bundle: dict, tr, va, te) -> dict[str, np.ndarray]:
     for short, key in (("logistic", "logistic regression"), ("gbm", "gradient boosting")):
         p[key] = est[short].predict_proba(Xte)[:, 1]
         cal, (method, _) = calibrate(est[short].predict_proba(Xva)[:, 1], yva, p[key])
-        p[f"{short} + {method}"] = np.asarray(cal, dtype=float)
+        if method != "none":       # train records no calibrated row then
+            p[f"{short} + {method}"] = np.asarray(cal, dtype=float)
 
     margin = est["margin_link"].predict_proba(
         est["margin_reg"].predict(Xte).reshape(-1, 1))[:, 1]
@@ -262,10 +268,15 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
     bundle = joblib.load(s.models_path / "model.joblib")
     results = json.loads(RESULTS.read_text(encoding="utf-8"))
-    tr, va, te = load_slices(conn)
+    from valwr.features.build import MatrixMismatch
+    try:
+        tr, va, te = load_slices(conn, bundle)
+    except MatrixMismatch as e:
+        print(f"  {e}")
+        return 1
     y = te["target"].to_numpy(int)
     if len(te) != results["n_test"]:
         print(f"test slice is {len(te):,} matches but the model was scored on "

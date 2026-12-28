@@ -57,10 +57,11 @@ def ranking_scores(labels, scores) -> tuple[float, float]:
 
 from valwr import config
 from valwr.model import split
+from valwr.model.holdout import DEVELOPMENT_END
 from valwr.rating import potential as P
 from valwr.rating.normalize import build_norms
 from valwr.rating.rating import rate_performance
-from valwr.store import schema
+from valwr.model.holdout import open_development
 
 TEAM_SIZE = 5
 
@@ -149,7 +150,8 @@ def flag_check(conn, b, index, norms, seed: int = 42, as_json: bool = False) -> 
 
     print(f"flag cut z>={index.flag_cut:.2f}   (test period, after {b.val_end})")
     rows = conn.execute("SELECT * FROM match_players WHERE started_at >= ? "
-                        "AND rounds_played > 0", (b.val_end,)).fetchall()
+                        "AND started_at < ? AND rounds_played > 0",
+                        (b.val_end, DEVELOPMENT_END)).fetchall()
     lobbies = defaultdict(list)
     for r in rows:
         lobbies[r["match_id"]].append(dict(r))
@@ -256,7 +258,7 @@ def main(argv=None) -> int:
         return 2
 
     s = config.load(require_key=False)
-    conn = schema.connect(s.database_path)
+    conn = open_development(s.database_path)
     b = split.compute(conn)
     index = P.PerfIndex.load()
     norms = build_norms(conn, b.train_end)
@@ -271,8 +273,8 @@ def main(argv=None) -> int:
         print(f"evaluating on the VALIDATION period "
               f"({b.train_end}..{b.val_end})\n")
     else:
-        window = "started_at >= ? AND ? = ?"
-        params = (b.val_end, 1, 1)
+        window = "started_at >= ? AND started_at < ?"
+        params = (b.val_end, DEVELOPMENT_END)
         print(f"evaluating on the TEST period (after {b.val_end})\n")
 
     roles = {r["name"]: r["role"] for r in
